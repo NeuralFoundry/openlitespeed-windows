@@ -301,6 +301,7 @@ private:
 
     // The following member do not need to be initialized
     AutoStr2            m_sRealPathStore;
+    AutoStr2            m_sForcedTypeStore;
     int                 m_fdReqFile;
     struct stat         m_fileStat;
     int                 m_iScriptNameLen;
@@ -745,6 +746,11 @@ public:
                            const char *pQS, int qsLen, int escape);
     void setForcedType(const char *pType)   {   m_pForcedType = pType;      }
     const char *getForcedType() const       {   return m_pForcedType;       }
+    void copyForcedType(const char *pType)
+    {
+        m_sForcedTypeStore.setStr(pType);
+        m_pForcedType = m_sForcedTypeStore.c_str();
+    }
 
     int checkSymLink(const char *pPath, int pathLen, const char *pBegin);
 

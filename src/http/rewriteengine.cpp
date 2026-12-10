@@ -100,28 +100,9 @@ RewriteEngine::~RewriteEngine()
 }
 
 
-#define HT_MAX_FILE_SIZE    (4 * 1024 * 1024)
-#define HT_MAX_MIME_TYPES   1024
-
-static const char *internMimeType(const char *pType)
-{
-    static const char *s_types[HT_MAX_MIME_TYPES];
-    static int s_count = 0;
-    for (int i = 0; i < s_count; ++i)
-    {
-        if (strcmp(s_types[i], pType) == 0)
-            return s_types[i];
-    }
-    if (s_count >= HT_MAX_MIME_TYPES)
-        return NULL;
-    s_types[s_count] = strdup(pType);
-    if (!s_types[s_count])
-        return NULL;
-    return s_types[s_count++];
-}
-
 #define REWRITE_FILE_MAX_DEPTH  8
 #define REWRITE_FILE_MAX_SIZE   (4 * 1024 * 1024)
+#define REWRITE_FILE_MAX_LOADS  64
 
 //True if pPath lies inside pDir by its text, with no ".." component.
 static int isInsideDir(const char *pPath, const char *pDir)
@@ -161,11 +142,25 @@ int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
                                    int inVhRoot)
 {
     char pathBuf[4096] = {0};
+    static int s_loads = 0;
+    static off_t s_bytes = 0;
 
+    if (depth == 0)
+    {
+        s_loads = 0;
+        s_bytes = 0;
+    }
     if (depth >= REWRITE_FILE_MAX_DEPTH)
     {
         LS_ERROR("Rewrite file [%s] is nested more than %d levels deep.",
                  path, REWRITE_FILE_MAX_DEPTH);
+        return LS_FAIL;
+    }
+    if (++s_loads > REWRITE_FILE_MAX_LOADS)
+    {
+        if (s_loads == REWRITE_FILE_MAX_LOADS + 1)
+            LS_ERROR("Rewrite file [%s] not loaded: more than %d rewrite "
+                     "files in one load.", path, REWRITE_FILE_MAX_LOADS);
         return LS_FAIL;
     }
 
@@ -212,7 +207,8 @@ int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
         close(fd);
         return LS_FAIL;
     }
-    if (sb.st_size > REWRITE_FILE_MAX_SIZE)
+    if (sb.st_size > REWRITE_FILE_MAX_SIZE
+        || (s_bytes += sb.st_size) > REWRITE_FILE_MAX_SIZE)
     {
         LS_ERROR("Rewrite file [%s] is larger than %d bytes.", path,
                  REWRITE_FILE_MAX_SIZE);
@@ -1599,7 +1595,7 @@ int RewriteEngine::processRewrite(const RewriteRule *pRule,
         if (m_logLevel > 4)
             LS_INFO(pSession,
                     "[REWRITE] set forced type: '%s'", pRule->getMimeType());
-        pSession->getReq()->setForcedType(internMimeType(pRule->getMimeType()));
+        pSession->getReq()->copyForcedType(pRule->getMimeType());
     }
     return 0;
 }
