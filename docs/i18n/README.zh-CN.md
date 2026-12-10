@@ -4,7 +4,7 @@
 
 网站：[openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-OpenLiteSpeed Windows 版是 [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 Web 服务器的原生 Windows 构建版本。它无需 WSL、Docker 或虚拟机，即可在 Windows 10、Windows 11 和 Windows Server 上运行，通过 LSAPI 或 FastCGI 运行 PHP，既可以独立安装，也可以安装到 Laragon 和 XAMPP 中。全栈版还包含管理面板、MariaDB、phpMyAdmin 和 Cloudflare Tunnel，即使电脑只有内网 IP，上面的网站也能上线。在管理面板中可以安装 PHP 和 Node.js 版本，为每个网站指定独立的 PHP 版本，创建 WordPress、Laravel、Node.js 和 Python 网站，并管理数据库。基于 GPL-3.0 许可证免费开源。
+OpenLiteSpeed Windows 版是 [OpenLiteSpeed](https://openlitespeed.org) 1.9.6 Web 服务器的原生 Windows 构建版本。它无需 WSL、Docker 或虚拟机，即可在 Windows 10、Windows 11 和 Windows Server 上运行，通过 LSAPI 或 FastCGI 运行 PHP，既可以独立安装，也可以安装到 Laragon 和 XAMPP 中。全栈版还包含管理面板、MariaDB、phpMyAdmin 和 Cloudflare Tunnel，即使电脑只有内网 IP，上面的网站也能上线。在管理面板中可以安装 PHP 和 Node.js 版本，为每个网站指定独立的 PHP 版本，创建 WordPress、Laravel、Node.js 和 Python 网站，并管理数据库。基于 GPL-3.0 许可证免费开源。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ OpenLiteSpeed Windows 版是 [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 We
 
 ## 安装
 
-从 [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) 下载 `OpenLiteSpeed-1.9.4-win64-setup.exe` 并运行。安装程序会列出找到的 PHP 版本，推荐安装类型，并询问要安装的版本。
+从 [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) 下载 `OpenLiteSpeed-1.9.6-win64-setup.exe` 并运行。安装程序会列出找到的 PHP 版本，推荐安装类型，并询问要安装的版本。
 
 <img src="../setup.png" width="576" alt="OpenLiteSpeed Windows 版安装程序：选择版本和 PHP 版本">
 
@@ -108,7 +108,7 @@ OpenLiteSpeed Windows 版是 [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 We
 静默安装：
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | 选项 | 说明 |

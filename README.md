@@ -4,7 +4,7 @@
 
 Website: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-A native Windows build of the [OpenLiteSpeed](https://openlitespeed.org) web server 1.9.4. It runs on Windows 10, Windows 11 and Windows Server without WSL, Docker or a virtual machine, serves PHP through LSAPI or FastCGI and installs on its own or inside Laragon and XAMPP. The full stack edition adds a dashboard, MariaDB, phpMyAdmin and Cloudflare Tunnel, so a site on your computer can go online even behind a local IP. From the dashboard you install PHP and Node.js versions, give every site its own PHP version, create WordPress, Laravel, Node.js and Python sites and manage the databases. Free and open source under GPL-3.0.
+A native Windows build of the [OpenLiteSpeed](https://openlitespeed.org) web server 1.9.6. It runs on Windows 10, Windows 11 and Windows Server without WSL, Docker or a virtual machine, serves PHP through LSAPI or FastCGI and installs on its own or inside Laragon and XAMPP. The full stack edition adds a dashboard, MariaDB, phpMyAdmin and Cloudflare Tunnel, so a site on your computer can go online even behind a local IP. From the dashboard you install PHP and Node.js versions, give every site its own PHP version, create WordPress, Laravel, Node.js and Python sites and manage the databases. Free and open source under GPL-3.0.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.png">
@@ -82,7 +82,7 @@ Latency, memory, the full setup and the raw data are in [docs/BENCHMARKS.md](doc
 
 ## Installation
 
-Download `OpenLiteSpeed-1.9.4-win64-setup.exe` from [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) and run it. Setup shows the PHP versions it found, suggests the setup type and asks for the edition.
+Download `OpenLiteSpeed-1.9.6-win64-setup.exe` from [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) and run it. Setup shows the PHP versions it found, suggests the setup type and asks for the edition.
 
 <img src="docs/setup.png" width="576" alt="OpenLiteSpeed for Windows setup with the edition choice and the PHP version">
 
@@ -108,7 +108,7 @@ The website answers on port 80, or 8088 when port 80 is in use. WebAdmin is at `
 Unattended installation:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | Option | Description |

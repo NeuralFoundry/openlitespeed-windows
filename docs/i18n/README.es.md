@@ -4,7 +4,7 @@
 
 Sitio web: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-OpenLiteSpeed para Windows es una compilación nativa para Windows del servidor web [OpenLiteSpeed](https://openlitespeed.org) 1.9.4. Funciona en Windows 10, Windows 11 y Windows Server sin WSL, Docker ni máquina virtual, ejecuta PHP mediante LSAPI o FastCGI y se instala de forma independiente o dentro de Laragon y XAMPP. La edición full stack añade un panel de administración, MariaDB, phpMyAdmin y Cloudflare Tunnel, de modo que un sitio de su equipo puede publicarse en internet incluso detrás de una IP local. Desde el panel puede instalar versiones de PHP y Node.js, asignar a cada sitio su propia versión de PHP, crear sitios de WordPress, Laravel, Node.js y Python y administrar las bases de datos. Es gratuito y de código abierto con licencia GPL-3.0.
+OpenLiteSpeed para Windows es una compilación nativa para Windows del servidor web [OpenLiteSpeed](https://openlitespeed.org) 1.9.6. Funciona en Windows 10, Windows 11 y Windows Server sin WSL, Docker ni máquina virtual, ejecuta PHP mediante LSAPI o FastCGI y se instala de forma independiente o dentro de Laragon y XAMPP. La edición full stack añade un panel de administración, MariaDB, phpMyAdmin y Cloudflare Tunnel, de modo que un sitio de su equipo puede publicarse en internet incluso detrás de una IP local. Desde el panel puede instalar versiones de PHP y Node.js, asignar a cada sitio su propia versión de PHP, crear sitios de WordPress, Laravel, Node.js y Python y administrar las bases de datos. Es gratuito y de código abierto con licencia GPL-3.0.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ La latencia, la memoria, la configuración completa y los datos sin procesar est
 
 ## Instalación
 
-Descargue `OpenLiteSpeed-1.9.4-win64-setup.exe` desde [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) y ejecútelo. El instalador muestra las versiones de PHP que encontró, sugiere el tipo de instalación y pregunta por la edición.
+Descargue `OpenLiteSpeed-1.9.6-win64-setup.exe` desde [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) y ejecútelo. El instalador muestra las versiones de PHP que encontró, sugiere el tipo de instalación y pregunta por la edición.
 
 <img src="../setup.png" width="576" alt="Instalador de OpenLiteSpeed para Windows con la elección de edición y la versión de PHP">
 
@@ -108,7 +108,7 @@ El sitio web responde en el puerto 80, o en el 8088 si el puerto 80 está ocupad
 Instalación desatendida:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | Opción | Descripción |

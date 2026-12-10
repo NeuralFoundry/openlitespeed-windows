@@ -4,7 +4,7 @@
 
 Web サイト: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-Windows版 OpenLiteSpeed は、[OpenLiteSpeed](https://openlitespeed.org) Web サーバー 1.9.4 のネイティブ Windows ビルドです。WSL、Docker、仮想マシンなしで Windows 10、Windows 11、Windows Server 上で動作し、PHP を LSAPI または FastCGI で実行します。単体でも、Laragon や XAMPP の中にもインストールできます。フルスタック エディションにはダッシュボード、MariaDB、phpMyAdmin、Cloudflare Tunnel が加わり、ローカル IP の背後にあるパソコン上のサイトでもインターネットに公開できます。ダッシュボードからは PHP と Node.js のバージョンのインストール、サイトごとの PHP バージョンの指定、WordPress、Laravel、Node.js、Python サイトの作成、データベースの管理ができます。GPL-3.0 で提供される無料のオープンソースソフトウェアです。
+Windows版 OpenLiteSpeed は、[OpenLiteSpeed](https://openlitespeed.org) Web サーバー 1.9.6 のネイティブ Windows ビルドです。WSL、Docker、仮想マシンなしで Windows 10、Windows 11、Windows Server 上で動作し、PHP を LSAPI または FastCGI で実行します。単体でも、Laragon や XAMPP の中にもインストールできます。フルスタック エディションにはダッシュボード、MariaDB、phpMyAdmin、Cloudflare Tunnel が加わり、ローカル IP の背後にあるパソコン上のサイトでもインターネットに公開できます。ダッシュボードからは PHP と Node.js のバージョンのインストール、サイトごとの PHP バージョンの指定、WordPress、Laravel、Node.js、Python サイトの作成、データベースの管理ができます。GPL-3.0 で提供される無料のオープンソースソフトウェアです。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ Windows版 OpenLiteSpeed は、[OpenLiteSpeed](https://openlitespeed.org) Web �
 
 ## インストール
 
-[Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) から `OpenLiteSpeed-1.9.4-win64-setup.exe` をダウンロードして実行します。セットアップは検出した PHP バージョンを表示し、セットアップの種類を提案して、エディションを尋ねます。
+[Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) から `OpenLiteSpeed-1.9.6-win64-setup.exe` をダウンロードして実行します。セットアップは検出した PHP バージョンを表示し、セットアップの種類を提案して、エディションを尋ねます。
 
 <img src="../setup.png" width="576" alt="Windows版 OpenLiteSpeed のセットアップ画面。エディションの選択と PHP バージョン">
 
@@ -108,7 +108,7 @@ Web サイトはポート 80 で応答し、ポート 80 が使用中の場合�
 無人インストール:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | オプション | 説明 |

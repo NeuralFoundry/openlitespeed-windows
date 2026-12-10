@@ -4,7 +4,7 @@
 
 웹사이트: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-Windows용 OpenLiteSpeed는 [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 웹 서버의 네이티브 Windows 빌드입니다. WSL, Docker, 가상 머신 없이 Windows 10, Windows 11, Windows Server에서 실행되며, PHP를 LSAPI 또는 FastCGI로 실행하고, 단독으로 설치하거나 Laragon과 XAMPP 안에 설치할 수 있습니다. 풀 스택 에디션은 대시보드, MariaDB, phpMyAdmin, Cloudflare Tunnel을 추가로 제공하므로 로컬 IP 뒤에 있는 컴퓨터의 사이트도 인터넷에 공개할 수 있습니다. 대시보드에서 PHP와 Node.js 버전을 설치하고, 사이트마다 PHP 버전을 따로 지정하고, WordPress, Laravel, Node.js, Python 사이트를 만들고, 데이터베이스를 관리할 수 있습니다. GPL-3.0 라이선스의 무료 오픈 소스입니다.
+Windows용 OpenLiteSpeed는 [OpenLiteSpeed](https://openlitespeed.org) 1.9.6 웹 서버의 네이티브 Windows 빌드입니다. WSL, Docker, 가상 머신 없이 Windows 10, Windows 11, Windows Server에서 실행되며, PHP를 LSAPI 또는 FastCGI로 실행하고, 단독으로 설치하거나 Laragon과 XAMPP 안에 설치할 수 있습니다. 풀 스택 에디션은 대시보드, MariaDB, phpMyAdmin, Cloudflare Tunnel을 추가로 제공하므로 로컬 IP 뒤에 있는 컴퓨터의 사이트도 인터넷에 공개할 수 있습니다. 대시보드에서 PHP와 Node.js 버전을 설치하고, 사이트마다 PHP 버전을 따로 지정하고, WordPress, Laravel, Node.js, Python 사이트를 만들고, 데이터베이스를 관리할 수 있습니다. GPL-3.0 라이선스의 무료 오픈 소스입니다.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ Windows용 OpenLiteSpeed는 [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 웹
 
 ## 설치
 
-[Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest)에서 `OpenLiteSpeed-1.9.4-win64-setup.exe`를 내려받아 실행합니다. 설치 프로그램은 찾은 PHP 버전을 보여 주고, 설치 유형을 제안하고, 에디션을 묻습니다.
+[Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest)에서 `OpenLiteSpeed-1.9.6-win64-setup.exe`를 내려받아 실행합니다. 설치 프로그램은 찾은 PHP 버전을 보여 주고, 설치 유형을 제안하고, 에디션을 묻습니다.
 
 <img src="../setup.png" width="576" alt="에디션 선택과 PHP 버전이 표시된 Windows용 OpenLiteSpeed 설치 화면">
 
@@ -108,7 +108,7 @@ Windows용 OpenLiteSpeed는 [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 웹
 무인 설치:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | 옵션 | 설명 |

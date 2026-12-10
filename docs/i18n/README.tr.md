@@ -4,7 +4,7 @@
 
 Web sitesi: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-Windows için OpenLiteSpeed, [OpenLiteSpeed](https://openlitespeed.org) 1.9.4 web sunucusunun yerel (native) Windows derlemesidir. WSL, Docker ya da sanal makine olmadan Windows 10, Windows 11 ve Windows Server üzerinde çalışır, PHP'yi LSAPI veya FastCGI ile sunar ve tek başına ya da Laragon ve XAMPP içine kurulur. Full stack sürümü buna bir yönetim paneli, MariaDB, phpMyAdmin ve Cloudflare Tunnel ekler, böylece bilgisayarınızdaki bir site yerel bir IP arkasında olsa bile internete açılabilir. Yönetim panelinden PHP ve Node.js sürümlerini kurar, her siteye kendi PHP sürümünü verir, WordPress, Laravel, Node.js ve Python siteleri oluşturur ve veritabanlarını yönetirsiniz. GPL-3.0 lisansıyla ücretsiz ve açık kaynaktır.
+Windows için OpenLiteSpeed, [OpenLiteSpeed](https://openlitespeed.org) 1.9.6 web sunucusunun yerel (native) Windows derlemesidir. WSL, Docker ya da sanal makine olmadan Windows 10, Windows 11 ve Windows Server üzerinde çalışır, PHP'yi LSAPI veya FastCGI ile sunar ve tek başına ya da Laragon ve XAMPP içine kurulur. Full stack sürümü buna bir yönetim paneli, MariaDB, phpMyAdmin ve Cloudflare Tunnel ekler, böylece bilgisayarınızdaki bir site yerel bir IP arkasında olsa bile internete açılabilir. Yönetim panelinden PHP ve Node.js sürümlerini kurar, her siteye kendi PHP sürümünü verir, WordPress, Laravel, Node.js ve Python siteleri oluşturur ve veritabanlarını yönetirsiniz. GPL-3.0 lisansıyla ücretsiz ve açık kaynaktır.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ Gecikme, bellek kullanımı, test ortamının tamamı ve ham veriler [docs/BENCH
 
 ## Kurulum
 
-`OpenLiteSpeed-1.9.4-win64-setup.exe` dosyasını [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) sayfasından indirip çalıştırın. Kurulum, bulduğu PHP sürümlerini gösterir, kurulum türünü önerir ve hangi sürümün kurulacağını sorar.
+`OpenLiteSpeed-1.9.6-win64-setup.exe` dosyasını [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) sayfasından indirip çalıştırın. Kurulum, bulduğu PHP sürümlerini gösterir, kurulum türünü önerir ve hangi sürümün kurulacağını sorar.
 
 <img src="../setup.png" width="576" alt="Sürüm seçimi ve PHP sürümüyle Windows için OpenLiteSpeed kurulumu">
 
@@ -108,7 +108,7 @@ Web sitesi 80 numaralı portta, bu port kullanılıyorsa 8088'de yanıt verir. W
 Gözetimsiz kurulum:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | Seçenek | Açıklama |

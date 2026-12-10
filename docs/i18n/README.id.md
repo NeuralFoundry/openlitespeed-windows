@@ -4,7 +4,7 @@
 
 Situs web: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-OpenLiteSpeed untuk Windows adalah build native Windows dari web server [OpenLiteSpeed](https://openlitespeed.org) 1.9.4. Server ini berjalan di Windows 10, Windows 11, dan Windows Server tanpa WSL, Docker, atau mesin virtual, menjalankan PHP melalui LSAPI atau FastCGI, dan dapat diinstal sendiri atau di dalam Laragon dan XAMPP. Edisi full stack menambahkan dasbor, MariaDB, phpMyAdmin, dan Cloudflare Tunnel, sehingga situs di komputer Anda bisa online meskipun berada di balik IP lokal. Dari dasbor, Anda dapat menginstal versi PHP dan Node.js, memberi setiap situs versi PHP sendiri, membuat situs WordPress, Laravel, Node.js, dan Python, serta mengelola database. Gratis dan open source dengan lisensi GPL-3.0.
+OpenLiteSpeed untuk Windows adalah build native Windows dari web server [OpenLiteSpeed](https://openlitespeed.org) 1.9.6. Server ini berjalan di Windows 10, Windows 11, dan Windows Server tanpa WSL, Docker, atau mesin virtual, menjalankan PHP melalui LSAPI atau FastCGI, dan dapat diinstal sendiri atau di dalam Laragon dan XAMPP. Edisi full stack menambahkan dasbor, MariaDB, phpMyAdmin, dan Cloudflare Tunnel, sehingga situs di komputer Anda bisa online meskipun berada di balik IP lokal. Dari dasbor, Anda dapat menginstal versi PHP dan Node.js, memberi setiap situs versi PHP sendiri, membuat situs WordPress, Laravel, Node.js, dan Python, serta mengelola database. Gratis dan open source dengan lisensi GPL-3.0.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ Latensi, memori, pengaturan lengkap, dan data mentah ada di [docs/BENCHMARKS.md]
 
 ## Instalasi
 
-Unduh `OpenLiteSpeed-1.9.4-win64-setup.exe` dari [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest), lalu jalankan. Setup menampilkan versi PHP yang ditemukan, menyarankan jenis setup, dan menanyakan edisi yang akan diinstal.
+Unduh `OpenLiteSpeed-1.9.6-win64-setup.exe` dari [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest), lalu jalankan. Setup menampilkan versi PHP yang ditemukan, menyarankan jenis setup, dan menanyakan edisi yang akan diinstal.
 
 <img src="../setup.png" width="576" alt="Setup OpenLiteSpeed untuk Windows dengan pilihan edisi dan versi PHP">
 
@@ -108,7 +108,7 @@ Situs web merespons di port 80, atau 8088 jika port 80 sedang dipakai. WebAdmin 
 Instalasi tanpa interaksi:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | Opsi | Keterangan |

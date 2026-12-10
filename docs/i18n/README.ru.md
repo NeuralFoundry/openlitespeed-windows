@@ -4,7 +4,7 @@
 
 Сайт: [openlitespeed.dev/windows](https://openlitespeed.dev/windows/)
 
-OpenLiteSpeed для Windows является нативной Windows-сборкой веб-сервера [OpenLiteSpeed](https://openlitespeed.org) 1.9.4. Он работает в Windows 10, Windows 11 и Windows Server без WSL, Docker и виртуальной машины, запускает PHP через LSAPI или FastCGI и устанавливается отдельно или внутрь Laragon и XAMPP. Редакция full stack добавляет панель управления, MariaDB, phpMyAdmin и Cloudflare Tunnel, поэтому сайт на вашем компьютере можно опубликовать в интернете даже за локальным IP. В панели управления можно устанавливать версии PHP и Node.js, назначать каждому сайту свою версию PHP, создавать сайты на WordPress, Laravel, Node.js и Python и управлять базами данных. Бесплатный проект с открытым исходным кодом под лицензией GPL-3.0.
+OpenLiteSpeed для Windows является нативной Windows-сборкой веб-сервера [OpenLiteSpeed](https://openlitespeed.org) 1.9.6. Он работает в Windows 10, Windows 11 и Windows Server без WSL, Docker и виртуальной машины, запускает PHP через LSAPI или FastCGI и устанавливается отдельно или внутрь Laragon и XAMPP. Редакция full stack добавляет панель управления, MariaDB, phpMyAdmin и Cloudflare Tunnel, поэтому сайт на вашем компьютере можно опубликовать в интернете даже за локальным IP. В панели управления можно устанавливать версии PHP и Node.js, назначать каждому сайту свою версию PHP, создавать сайты на WordPress, Laravel, Node.js и Python и управлять базами данных. Бесплатный проект с открытым исходным кодом под лицензией GPL-3.0.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../panel-dark.png">
@@ -82,7 +82,7 @@ WordPress без кэша работает примерно с одной ско
 
 ## Установка
 
-Скачайте `OpenLiteSpeed-1.9.4-win64-setup.exe` со страницы [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) и запустите его. Установщик показывает найденные версии PHP, предлагает тип установки и спрашивает, какую редакцию установить.
+Скачайте `OpenLiteSpeed-1.9.6-win64-setup.exe` со страницы [Releases](https://github.com/NeuralFoundry/openlitespeed-windows/releases/latest) и запустите его. Установщик показывает найденные версии PHP, предлагает тип установки и спрашивает, какую редакцию установить.
 
 <img src="../setup.png" width="576" alt="Установщик OpenLiteSpeed для Windows с выбором редакции и версии PHP">
 
@@ -108,7 +108,7 @@ WordPress без кэша работает примерно с одной ско
 Автоматическая установка:
 
 ```bat
-OpenLiteSpeed-1.9.4-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
+OpenLiteSpeed-1.9.6-win64-setup.exe --silent --mode standalone --download-php 8.4 --edition full
 ```
 
 | Параметр | Описание |

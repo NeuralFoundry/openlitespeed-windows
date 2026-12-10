@@ -53,7 +53,7 @@ CMake option `-DOLS_POISON_NEW=ON` fills new and freed memory with a pattern, wh
 ## Running a development build
 
 ```bat
-xcopy /e /i build\OpenLiteSpeed-1.9.4-win64 C:\ols-dev
+xcopy /e /i build\OpenLiteSpeed-1.9.6-win64 C:\ols-dev
 powershell -ExecutionPolicy Bypass -File C:\ols-dev\install.ps1 -Mode standalone -HttpPort 8088 -AdminPort 7081
 C:\ols-dev\bin\openlitespeed.exe -d
 ```

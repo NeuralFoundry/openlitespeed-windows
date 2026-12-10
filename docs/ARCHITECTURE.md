@@ -1,6 +1,6 @@
 # How OpenLiteSpeed runs on Windows
 
-This port builds OpenLiteSpeed 1.9.4 as a native Win32 program with Microsoft Visual C++. There is no Cygwin, MSYS2 or WSL layer. Almost all of the server code is the upstream code; the Windows specific work lives in `win/`, and the upstream sources carry small `#ifdef _WIN32` changes where Windows behaves differently.
+This port builds OpenLiteSpeed 1.9.6 as a native Win32 program with Microsoft Visual C++. There is no Cygwin, MSYS2 or WSL layer. Almost all of the server code is the upstream code; the Windows specific work lives in `win/`, and the upstream sources carry small `#ifdef _WIN32` changes where Windows behaves differently.
 
 ## Compatibility layer
 
