@@ -21,6 +21,7 @@
 #include <lsdef.h>
 #include <log4cxx/tmplogid.h>
 #include <stdarg.h>
+#include <string.h>
 
 typedef struct ssl_ctx_st SSL_CTX;
 
@@ -137,6 +138,42 @@ private:
     static int             s_iInChroot;
 
     LS_NO_COPY_ASSIGN(ConfigCtx);
+};
+
+
+class ConfigRootScope
+{
+public:
+    ConfigRootScope(const char *pVhRoot, const char *pDocRoot)
+    {
+        save(m_aVhRoot, ConfigCtx::getVhRoot());
+        save(m_aDocRoot, ConfigCtx::getDocRoot());
+        if (pVhRoot && strlen(pVhRoot) < MAX_PATH_LEN)
+            ConfigCtx::setVhRoot(pVhRoot);
+        else
+            ConfigCtx::clearVhRoot();
+        if (pDocRoot && strlen(pDocRoot) < MAX_PATH_LEN)
+            ConfigCtx::setDocRoot(pDocRoot);
+        else
+            ConfigCtx::clearDocRoot();
+    }
+    ~ConfigRootScope()
+    {
+        ConfigCtx::setVhRoot(m_aVhRoot);
+        ConfigCtx::setDocRoot(m_aDocRoot);
+    }
+
+private:
+    static void save(char *pDest, const char *pSrc)
+    {
+        size_t len = strnlen(pSrc, MAX_PATH_LEN - 1);
+        memcpy(pDest, pSrc, len);
+        pDest[len] = 0;
+    }
+    char m_aVhRoot[MAX_PATH_LEN];
+    char m_aDocRoot[MAX_PATH_LEN];
+
+    LS_NO_COPY_ASSIGN(ConfigRootScope);
 };
 
 #endif // CONFIGCTX_H

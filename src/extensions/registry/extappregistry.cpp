@@ -559,9 +559,20 @@ static int remapLegacyTmpSocket(char *address, int size)
     int rootLen = strlen(root);
     while (rootLen > 1 && root[rootLen - 1] == '/')
         --rootLen;
+#ifdef _WIN32
+    char moved[MAX_PATH_LEN];
+    int n = snprintf(moved, sizeof(moved), "uds:/%.*s/extapp-sock/%s",
+                     rootLen, root, name);
+    if (n < 0 || n >= size || n >= (int)sizeof(moved)
+        || n - 5 >= LS_UDS_MAX_LEN)
+        return 0;
+    memcpy(address, moved, n + 1);
+    return 1;
+#else
     int n = snprintf(address, size, "uds:/%.*s/extapp-sock/%s",
                      rootLen, root, name);
     return (n < 0 || n >= size || n - 5 >= LS_UDS_MAX_LEN) ? -1 : 1;
+#endif
 }
 
 

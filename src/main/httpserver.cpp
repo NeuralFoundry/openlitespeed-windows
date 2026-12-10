@@ -2661,6 +2661,10 @@ static int buildExtappSocket(char *buf, int size, const char *name)
         --rootLen;
     int len = snprintf(buf, size, "uds:/%.*s/extapp-sock/%s",
                        rootLen, root, name);
+#ifdef _WIN32
+    if (len <= 0 || len >= size || len - 5 >= LS_UDS_MAX_LEN)
+        len = snprintf(buf, size, "uds:/" DEFAULT_TMP_DIR "/%s", name);
+#endif
     return (len > 0 && len < size && len - 5 < LS_UDS_MAX_LEN) ? 0 : -1;
 }
 
@@ -5488,8 +5492,14 @@ int HttpServerImpl::configServer(int reconfig, XmlNode *pRoot)
     configTuning(pRoot);
 
     // mod_acme must get the account key's thumbprint; a config test only reads.
+#ifdef _WIN32
+    UseAcme::syncThumbprint(pRoot,
+                            !MainServerConfig::getInstance().getConfTestMode()
+                            && !ols_worker_no());
+#else
     UseAcme::syncThumbprint(pRoot,
                             !MainServerConfig::getInstance().getConfTestMode());
+#endif
     //Must load modules before parse and set scriptHandlers
     configModules(pRoot);
 

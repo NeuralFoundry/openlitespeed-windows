@@ -67,6 +67,8 @@ struct HtWatch
     AutoStr2                m_path;
     AutoStr2                m_rules;
     AutoStr2                m_base;
+    AutoStr2                m_vhRoot;
+    AutoStr2                m_docRoot;
     const RewriteMapList   *m_pMaps;
     RewriteRuleList        *m_pOwn;
     HtAcl                  *m_pAcl;
@@ -1503,7 +1505,11 @@ int HttpContext::configRewriteRule(const RewriteMapList *pMapList,
         reloadHtaccess();
         return 0;
     }
-    if (htaccessPath && *htaccessPath == '/' && !m_pHtWatch
+    if (htaccessPath && (*htaccessPath == '/'
+#ifdef _WIN32
+                         || ols_is_drive_path(htaccessPath)
+#endif
+                        ) && !m_pHtWatch
         && !m_pRewriteRules && !(m_iConfigBits & BIT_REWRITE_RULE)
         && (!pRule || strcasestr(pRule, "RewriteFile") == NULL))
         return watchHtaccess(pMapList, pRule, htaccessPath);
@@ -1546,6 +1552,8 @@ int HttpContext::watchHtaccess(const RewriteMapList *pMapList,
     if (pRule)
         w->m_rules.setStr(pRule);
     w->m_pMaps = pMapList;
+    w->m_vhRoot.setStr(ConfigCtx::getVhRoot());
+    w->m_docRoot.setStr(ConfigCtx::getDocRoot());
     w->m_pOwn = new RewriteRuleList();
     w->m_pAcl = NULL;
     w->m_iCfgBits = m_iConfigBits & (BIT_REWRITE_ENGINE | BIT_REWRITE_INHERIT);
@@ -1567,6 +1575,8 @@ int HttpContext::watchHtaccess(const RewriteMapList *pMapList,
 void HttpContext::loadHtaccessRules()
 {
     HtWatch *w = m_pHtWatch;
+    ConfigCtx currentCtx(NULL, "htaccess");
+    ConfigRootScope roots(w->m_vhRoot.c_str(), w->m_docRoot.c_str());
     RewriteRuleList *pList = new RewriteRuleList();
     RewriteRule::setLogger(NULL, TmpLogId::getLogId());
     if (w->m_rules.len() > 0)

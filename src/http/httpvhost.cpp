@@ -17,6 +17,7 @@
 *****************************************************************************/
 #include <http/httpvhost.h>
 
+#include <config.h>
 #include <http/accesscache.h>
 #include <http/accesslog.h>
 #include <http/awstats.h>
@@ -757,7 +758,10 @@ HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
     AutoStr2 missURI; //A while URI start with /
     AutoStr2 missLoc;  //A loc should be added to pContext location for the full path
     if (pContext && pContext->isNullContext() && enableAutoLoadHt())
+    {
+        ConfigRootScope roots(getVhRoot()->c_str(), getDocRoot()->c_str());
         pContext->reviveNullContext();
+    }
     while (pContext && !dirMatch(pContext, pURI, iUriLen, &missURI, &missLoc))
     {
         char achRealPath[MAX_PATH_LEN];
@@ -787,6 +791,7 @@ HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
         pContext = pContext0;
         if (enableAutoLoadHt())
         {
+            ConfigRootScope roots(getVhRoot()->c_str(), getDocRoot()->c_str());
             lstrncat(achRealPath, ".htaccess", sizeof(achRealPath));
             pContext->configRewriteRule(NULL, NULL, achRealPath);
         }
@@ -1744,6 +1749,11 @@ static int buildUdsSocket(char *buf, int max_len, const char *pVhostName,
     else
         prefixLen = snprintf(buf, max_len, "uds:/%.*s/extapp-sock/",
                              rootLen, root);
+#ifdef _WIN32
+    if (prefixLen < 0 || prefixLen + (int)strlen(pVhostName)
+        + (int)strlen(pAppName) + 7 > max_len - 1)
+        prefixLen = snprintf(buf, max_len, "uds:/" DEFAULT_TMP_DIR "/");
+#endif
     if (prefixLen < 0 || prefixLen >= max_len - 7)
         return -1;
     char *p = buf + prefixLen;

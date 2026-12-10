@@ -132,6 +132,11 @@ static int isInsideDir(const char *pPath, const char *pDir)
 #endif
                   ))
         return 0;
+#ifdef _WIN32
+    if (strchr(pPath, '\\') || strchr(pPath + (ols_is_drive_path(pPath) ? 2 : 0), ':')
+        || (pPath[0] == '/' && pPath[1] == '/'))
+        return 0;
+#endif
     size_t len = strlen(pDir);
     while (len > 1 && pDir[len - 1] == '/')
         --len;

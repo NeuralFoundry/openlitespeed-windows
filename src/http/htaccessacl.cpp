@@ -3,9 +3,11 @@
 #include <http/htauth.h>
 #include <http/httpcontext.h>
 #include <http/userdir.h>
+#include <main/mainserverconfig.h>
 #include <util/pcregex.h>
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -764,6 +766,42 @@ int is_script(const char *base)
     return e.size() == 4 && e.compare(0, 3, "php") == 0 && isdigit((unsigned char)e[3]);
 }
 
+int auth_file_path(const S &in, S &out)
+{
+    out = in;
+#ifdef _WIN32
+    std::replace(out.begin(), out.end(), '\\', '/');
+    if (out.size() < 2 || (out[0] == '/' && out[1] == '/'))
+        return 0;
+    int drive = ols_is_drive_path(out.c_str());
+    if (out.find(':', drive ? 2 : 0) != S::npos || (out[0] != '/' && !drive))
+        return 0;
+#else
+    if (out.empty() || out[0] != '/')
+        return 0;
+#endif
+    char real[PATH_MAX];
+    if (!realpath(out.c_str(), real))
+        return 0;
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    size_t len = root ? strlen(root) : 0;
+    while (len > 1 && root[len - 1] == '/')
+        --len;
+    static const char *const s_private[] = { "/admin/", "/conf/" };
+    for (size_t i = 0; len && i < sizeof(s_private) / sizeof(s_private[0]); ++i)
+    {
+        S prefix(root, len);
+        prefix += s_private[i];
+#ifdef _WIN32
+        if (strncasecmp(real, prefix.c_str(), prefix.size()) == 0)
+#else
+        if (strncmp(real, prefix.c_str(), prefix.size()) == 0)
+#endif
+            return 0;
+    }
+    return 1;
+}
+
 const HTAuth *get_auth(const S &user, const S &group, const S &name)
 {
     static std::map<S, HTAuth *> cache;
@@ -892,10 +930,13 @@ int htAclCheck(const HttpContext *pContext, const char *pRealPath,
     if (authStr.empty() || !eval(m.req, p, 1, authStr))
         return HTACL_DENY;
     struct stat st;
-    if (!ieq(m.authType, "basic") || (!m.provider.empty() && !ieq(m.provider, "file")) || m.userFile.empty()
-        || stat(m.userFile.c_str(), &st) != 0)
+    S userFile, groupFile;
+    if (!ieq(m.authType, "basic") || (!m.provider.empty() && !ieq(m.provider, "file"))
+        || !auth_file_path(m.userFile, userFile)
+        || (!m.groupFile.empty() && !auth_file_path(m.groupFile, groupFile))
+        || stat(userFile.c_str(), &st) != 0)
         return HTACL_DENY;
-    *pAuth = get_auth(m.userFile, m.groupFile, m.authName.empty() ? S("Restricted") : m.authName);
+    *pAuth = get_auth(userFile, groupFile, m.authName.empty() ? S("Restricted") : m.authName);
     *pRequired = get_required(authStr);
     return *pAuth && *pRequired ? HTACL_AUTH : HTACL_DENY;
 }

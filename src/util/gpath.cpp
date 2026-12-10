@@ -347,6 +347,72 @@ bool GPath::hasSymLinks(char *path, char *pEnd, char *pStart)
 
 #define GPATH_PATH_MAX  4096
 #define MAX_LINKS       8
+#ifdef _WIN32
+static int checkDriveLinks(char *path, char *pEnd, const char *pathBufEnd,
+                           char *pStart, int getRealPath, int *hasLink)
+{
+    char buf[GPATH_PATH_MAX], real[GPATH_PATH_MAX], target[GPATH_PATH_MAX];
+    size_t len = pEnd - path;
+    if (len >= sizeof(buf))
+    {
+        errno = ENAMETOOLONG;
+        return LS_FAIL;
+    }
+    memcpy(buf, path, len);
+    buf[len] = 0;
+    size_t from = (pStart && pStart > path && pStart <= pEnd) ? pStart - path : 2;
+    if (from < 2)
+        from = 2;
+    int link = 0;
+    for (size_t i = from + 1; i <= len && !link; ++i)
+    {
+        if ((buf[i] != '/' && buf[i] != 0) || buf[i - 1] == '/')
+            continue;
+        char c = buf[i];
+        buf[i] = 0;
+        if (readlink(buf, target, sizeof(target)) != -1)
+            link = 1;
+        else if (errno != EINVAL)
+        {
+            buf[i] = c;
+            break;
+        }
+        buf[i] = c;
+    }
+    if (!link)
+        return len;
+    if (hasLink)
+        *hasLink = 1;
+    if (!getRealPath)
+    {
+        errno = EACCES;
+        return LS_FAIL;
+    }
+    size_t keep = len;
+    while (!realpath(buf, real))
+    {
+        if (errno != ENOENT && errno != ENOTDIR)
+            return LS_FAIL;
+        char *s = strrchr(buf, '/');
+        if (!s || s <= buf + 2)
+            return LS_FAIL;
+        *s = 0;
+        keep = s - buf;
+    }
+    size_t n = strlen(real), rest = len - keep;
+    if (n + rest >= (size_t)(pathBufEnd - path))
+    {
+        errno = ENAMETOOLONG;
+        return LS_FAIL;
+    }
+    memmove(path + n, path + keep, rest);
+    memcpy(path, real, n);
+    path[n + rest] = 0;
+    return n + rest;
+}
+#endif
+
+
 int GPath::checkSymLinks(char *path, char *pEnd, const char *pathBufEnd,
                          char *pStart, int getRealPath, int *hasLink)
 {
@@ -370,6 +436,11 @@ int GPath::checkSymLinks(char *path, char *pEnd, const char *pathBufEnd,
         errno = EINVAL;
         return LS_FAIL;
     }
+#ifdef _WIN32
+    if (ols_is_drive_path(path))
+        return checkDriveLinks(path, pEnd, pathBufEnd, pStart, getRealPath,
+                               hasLink);
+#endif
     if ((!*path) || (*path != '/'))
     {
         errno = ENOENT;
