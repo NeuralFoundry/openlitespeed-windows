@@ -39,6 +39,8 @@ SET(unittest_STAT_SRCS
    ../test/extensions/cgidauthtest.cpp
    ../test/extensions/rootchecktest.cpp
    ../test/extensions/extworkerconfigtest.cpp
+   ../test/extensions/extconntest.cpp
+   ../test/extensions/proxyconntest.cpp
    ../test/h2/unpackedheaderstest.cpp
    ../test/http/expirestest.cpp
    ../test/http/rewritetest.cpp
@@ -50,10 +52,12 @@ SET(unittest_STAT_SRCS
    ../test/http/httpmimetest.cpp
    ../test/http/multipartbodyguardtest.cpp
    ../test/http/httpcgitooltest.cpp
+   ../test/http/staticfilecachedatatest.cpp
    ../test/http/chunkostest.cpp
    ../test/http/chunkistest.cpp
    ../test/http/httplistenerstest.cpp
    ../test/http/httpvhostlisttest.cpp
+   ../test/http/autoindextest.cpp
    ../test/http/httpreqtest.cpp
    ../test/http/httpreqheaderstest.cpp
    ../test/http/httpbuftest.cpp
@@ -69,6 +73,7 @@ SET(unittest_STAT_SRCS
    ../test/util/dlinkqueuetest.cpp
    ../test/util/gzipbuftest.cpp
    ../test/util/brotlibuftest.cpp
+   ../test/util/zstdbuftest.cpp
    ../test/util/vmembuftest.cpp
    ../test/util/gpathtest.cpp
    ../test/util/poolalloctest.cpp
@@ -163,7 +168,7 @@ SET( litespeedlib
     quic h2 lsquic -Wl,--whole-archive util lsr -Wl,--no-whole-archive ${MMDB_LIB}
     edio libssl.a libcrypto.a ${BSSL_ADD_LIB} ${libUnitTest}
     libz.a libpcre2-8.a libexpat.a libxml2.a
-    ${IP2LOC_ADD_LIB} ${BROTLI_ADD_LIB} udns ${LINUX_AIO_LIB} 
+    ${IP2LOC_ADD_LIB} ${BROTLI_ADD_LIB} ${ZSTD_ADD_LIB} udns ${LINUX_AIO_LIB} 
     -nodefaultlibs pthread rt ${LIBSAN} ${LIBATOMIC} 
     ${CMAKE_DL_LIBS} ${STDCXX} crypt bcrypt m gcc_eh c c_nonshared gcc
 )

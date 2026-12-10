@@ -450,6 +450,8 @@ int HttpListenerList::saveInUseListnersTo(HttpListenerList &rhs)
         if ((*iter)->getVHostMap()->getRef() <= 0)
         {
             LS_DBG_M("saveInUseListnersTo: delete %p.", *iter);
+            if ((*iter)->getQuicListener())
+                delete (*iter)->getQuicListener();
             delete(*iter);
         }
         else

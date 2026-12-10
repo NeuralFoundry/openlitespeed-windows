@@ -17,6 +17,8 @@
 *****************************************************************************/
 #include "extappregistry.h"
 
+#include <config.h>
+
 #include <http/handlerfactory.h>
 #include <http/handlertype.h>
 #include <http/serverprocessconfig.h>
@@ -26,6 +28,7 @@
 #include <main/mainserverconfig.h>
 #include <socket/gsockaddr.h>
 #include <util/autobuf.h>
+#include <util/daemonize.h>
 #include <util/hashstringmap.h>
 #include <util/rlimits.h>
 #include <util/staticobj.h>
@@ -46,6 +49,7 @@
 #include <lsdef.h>
 #include <extensions/scgi/scgiapp.h>
 #include <extensions/uwsgi/uwsgiapp.h>
+#include <pwd.h>
 #include <unistd.h>
 #include "../pidlist.h"
 
@@ -523,6 +527,44 @@ int ExtAppRegistry::resetStats()
 }
 
 
+// Return 1 when an old direct-child socket was moved, 0 when unchanged, or -1
+// when the new socket path cannot fit. The caller decides whether it starts
+// this app; externally managed sockets must keep their configured address.
+static int remapLegacyTmpSocket(char *address, int size)
+{
+    const char *socketPath = NULL;
+    if (strncasecmp(address, "uds://", 6) == 0
+        || strncasecmp(address, "unix:/", 6) == 0)
+        socketPath = address + 5;
+    if (!socketPath)
+        return 0;
+
+    while (socketPath[0] == '/' && socketPath[1] == '/')
+        ++socketPath;
+    size_t tmpLen = strlen(DEFAULT_TMP_DIR);
+    if (strncmp(socketPath, DEFAULT_TMP_DIR, tmpLen) != 0
+        || socketPath[tmpLen] != '/' || !socketPath[tmpLen + 1]
+        || strchr(socketPath + tmpLen + 1, '/') != NULL)
+        return 0;
+
+    const char *base = socketPath + tmpLen + 1;
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+        return -1;
+    char name[256];
+    if (strlen(base) >= sizeof(name))
+        return -1;
+    lstrncpy(name, base, sizeof(name));
+
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    int rootLen = strlen(root);
+    while (rootLen > 1 && root[rootLen - 1] == '/')
+        --rootLen;
+    int n = snprintf(address, size, "uds:/%.*s/extapp-sock/%s",
+                     rootLen, root, name);
+    return (n < 0 || n >= size || n - 5 >= LS_UDS_MAX_LEN) ? -1 : 1;
+}
+
+
 /**
  * This is only for php which set different user/group in vhost and server level
  * and which is defined as extApp in server level
@@ -561,8 +603,29 @@ int ExtAppRegistry::configVhostOwnPhp(HttpVHost *pVHost)
             return -1;
         }
 
+        iAutoStart = ConfigCtx::getCurConfigCtx()->
+                     getLongValue(pNode, "autoStart", 0, 2, 1);
+        if (iAutoStart)
+        {
+            int moved = remapLegacyTmpSocket(achAddress, sizeof(achAddress));
+            if (moved == -1)
+            {
+                LS_ERROR(&currentCtx, "External app socket path is too long");
+                return -1;
+            }
+            if (moved)
+                LS_NOTICE(&currentCtx, "Using %s for the external app socket",
+                          achAddress);
+        }
+
         ExtAppRegistry::getUniAppUri(pUri, achAddress, 256, pVHost->getUid());
         assert(pUri == achAddress);
+        if (strncasecmp(achAddress, "uds://", 6) == 0
+            && strlen(achAddress) - 5 >= LS_UDS_MAX_LEN)
+        {
+            LS_ERROR(&currentCtx, "Vhost PHP socket path is too long");
+            return -1;
+        }
 
         /**
          * Add the VHost name to the end of the pURI to avoid conflict with others
@@ -575,9 +638,6 @@ int ExtAppRegistry::configVhostOwnPhp(HttpVHost *pVHost)
         }
 
         LS_DBG(&currentCtx, "iType: %d", iType);
-        iAutoStart = ConfigCtx::getCurConfigCtx()->
-                                getLongValue(pNode, "autoStart", 0, 2, 1);
-
         pPath = pNode->getChildValue("path");
 
         if (iAutoStart)
@@ -856,6 +916,27 @@ ExtWorker *ExtAppRegistry::configExtApp(const XmlNode *pNode, const HttpVHost *p
     if ((pUri == NULL) && (iType != HandlerType::HT_LOGGER))
         return NULL;
 
+    if (iType == EA_LOGGER)
+        iAutoStart = EXTAPP_AUTOSTART_CGID;
+    else if (iType == EA_FCGI || iType == EA_LSAPI)
+        iAutoStart = ConfigCtx::getCurConfigCtx()->getLongValue(pNode, "autoStart",
+                     0, 2, 1);
+
+    // Older generated configurations place server-started app sockets in the
+    // temporary parent, which the worker can no longer write.
+    if (iAutoStart && pUri)
+    {
+        int moved = remapLegacyTmpSocket(achAddress, sizeof(achAddress));
+        if (moved == -1)
+        {
+            LS_ERROR(&currentCtx, "External app socket path is too long");
+            return NULL;
+        }
+        if (moved)
+            LS_NOTICE(&currentCtx, "Using %s for the external app socket",
+                      achAddress);
+    }
+
     //Check whether proxy is a UNIX Domain Type.  If it is not, check http
     //or https.
     if (iType == EA_PROXY)
@@ -895,14 +976,6 @@ ExtWorker *ExtAppRegistry::configExtApp(const XmlNode *pNode, const HttpVHost *p
 
     if ((iType == EA_FCGI) || (iType == EA_LOGGER) || (iType == EA_LSAPI) || (iType == EA_SCGI) || (iType == EA_UWSGI))
     {
-        if (iType == EA_LOGGER)
-            iAutoStart = EXTAPP_AUTOSTART_CGID;
-        else if (iType == EA_SCGI || iType == EA_UWSGI)
-            iAutoStart = EXTAPP_AUTOSTART_OFF;
-        else
-            iAutoStart = ConfigCtx::getCurConfigCtx()->getLongValue(pNode, "autoStart",
-                         0, 2, 1);
-
         if (iAutoStart && strlen(pUri) > 6 && strncasecmp(pUri, "uds://", 6) == 0)
         {
             int loop = 0;
@@ -962,6 +1035,17 @@ ExtWorker *ExtAppRegistry::configExtApp(const XmlNode *pNode, const HttpVHost *p
 
         if (iAutoStart)
         {
+            const char *extUser = pNode->getChildValue("extUser");
+            if (extUser)
+            {
+                gid_t gid;
+                struct passwd *pw = Daemonize::configUserGroup(extUser, NULL, gid);
+                if (pw && ServerProcessConfig::getInstance().isDedicatedWorkerUid(pw->pw_uid))
+                {
+                    LS_ERROR(&currentCtx, "extUser '%s' is reserved for server workers.", extUser);
+                    return NULL;
+                }
+            }
             if (ConfigCtx::getCurConfigCtx()->getAbsoluteFile(buf, pPath) != 0)
                 return NULL;
 

@@ -54,6 +54,7 @@
 #include <util/accesscontrol.h>
 #include <util/datetime.h>
 #include <util/daemonize.h>
+#include <util/gpath.h>
 #include <util/xmlnode.h>
 
 #include <extensions/localworker.h>
@@ -265,13 +266,14 @@ HttpVHost::HttpVHost(const char *pHostName)
     , m_iFeatures(VH_ENABLE | VH_SERVER_ENABLE |
                   VH_ENABLE_SCRIPT | LS_ALWAYS_FOLLOW |
                   VH_GZIP)
+    , m_iPendingRules(0)
     , m_pAccessCache(NULL)
     , m_pHotlinkCtrl(NULL)
     , m_pAwstats(NULL)
     , m_sName(pHostName)
     , m_sAdminEmails("")
-    , m_sAutoIndexURI("/_autoindex/default.php")
     , m_acme(0)
+    , m_acmeChallenge(0)
     , m_fileSsl(0)
     , m_parentSsl(0)
     , m_iMappingRef(0)
@@ -499,14 +501,14 @@ void HttpVHost::onTimer()
                 {
                     if (LogRotate::testRolling(
                         m_pAccessLog[i]->getAppender(),
-                        procConfig.getUid(),
+                        procConfig.getWrkUid(),
                         procConfig.getGid()))
                     {
                         if (!i && m_pAwstats)
                             m_pAwstats->update(this);
                         else
                             LogRotate::testAndRoll(m_pAccessLog[i]->getAppender(),
-                                                procConfig.getUid(),
+                                                procConfig.getWrkUid(),
                                                 procConfig.getGid());
                     }
                     else if (!i && m_pAwstats)
@@ -515,12 +517,12 @@ void HttpVHost::onTimer()
             }
         }
         if (m_pBytesLog)
-            LogRotate::testAndRoll(m_pBytesLog, procConfig.getUid(),
+            LogRotate::testAndRoll(m_pBytesLog, procConfig.getWrkUid(),
                                    procConfig.getGid());
         if (m_pLogger)
         {
             LogRotate::testAndRoll(m_pLogger->getAppender(),
-                                   procConfig.getUid(), procConfig.getGid());
+                                   procConfig.getWrkUid(), procConfig.getGid());
         }
     }
 }
@@ -709,9 +711,46 @@ bool HttpVHost::dirMatch(HttpContext * &pContext, const char *pURI,
 }
 
 
+int HttpVHost::loadDeferredRules(HttpContext *pContext,
+                                 const RewriteMapList *pMapList)
+{
+    ConfigCtx currentCtx(getName(), "rewrite");
+    if (getDocRoot()->c_str())
+        ConfigCtx::setDocRoot(getDocRoot()->c_str());
+    if (getVhRoot()->c_str())
+        ConfigCtx::setVhRoot(getVhRoot()->c_str());
+    ConfigCtx::setVhName(getName());
+    ConfigCtx::setVhDomain(getVhDomain()->c_str() ? getVhDomain()->c_str()
+                                                  : getName());
+    return pContext->loadDeferredRules(pMapList);
+}
+
+
+void HttpVHost::deferRules(HttpContext *pContext)
+{
+    pContext->setRulesPending(1);
+    ++m_iPendingRules;
+}
+
+
+void HttpVHost::loadPendingRules(HttpContext *pContext)
+{
+    if (!pContext)
+        return;
+    loadPendingRules((HttpContext *)pContext->getParent());
+    if (!pContext->isRulesPending())
+        return;
+    loadDeferredRules(pContext, getRewriteMaps());
+    --m_iPendingRules;
+    m_contexts.inheritRewriteState(pContext);
+}
+
+
 HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
 {
     HttpContext *pContext = (HttpContext *)m_contexts.bestMatch(pURI, iUriLen);
+    if (m_iPendingRules > 0)
+        loadPendingRules(pContext);
     LS_DBG_L(ConfigCtx::getCurConfigCtx(), "HttpVHost::bestMatch %.*s (len %d) return %p, loc %s.",
              (int)iUriLen, pURI, (int)iUriLen, pContext, pContext ? pContext->getLocation() : "nil");
 
@@ -727,6 +766,13 @@ HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
 
         lstrncpy(achRealPath + locLen, missLoc.c_str(), sizeof(achRealPath) - locLen);
 
+        if (access(achRealPath, F_OK) != 0)
+        {
+            LS_DBG_L(ConfigCtx::getCurConfigCtx(), "path %s not accessible.",
+                     achRealPath);
+            break;
+        }
+
         HttpContext *pContext0 = addContext(missURI.c_str(), HandlerType::HT_NULL,
                               achRealPath, NULL, 1);
         LS_DBG_H(ConfigCtx::getCurConfigCtx(), "Tried to add new context: "
@@ -735,25 +781,12 @@ HttpContext *HttpVHost::bestMatch(const char *pURI, size_t iUriLen)
         if (pContext0 == NULL)
             break;
 
-        if (access(achRealPath, F_OK) != 0)
-        {
-            pContext0->setConfigBit2(BIT2_NULL_CONTEXT, 1);
-
-            LS_DBG_L(ConfigCtx::getCurConfigCtx(),
-                     "path %s not accessible, added null context %p.",
-                     achRealPath, pContext0);
-
-
-
-
-            break;
-        }
+        pContext0->setConfigBit2(BIT2_AUTO_CONTEXT, 1);
 
         pContext0->inherit(pContext);
         pContext = pContext0;
         if (enableAutoLoadHt())
         {
-            //If have .htaccess in this DIR, load it
             lstrncat(achRealPath, ".htaccess", sizeof(achRealPath));
             pContext->configRewriteRule(NULL, NULL, achRealPath);
         }
@@ -941,6 +974,10 @@ int HttpVHost::configBasics(const XmlNode *pVhConfNode, int iChrootLen)
     enableBr((HttpServerConfig::getInstance().getBrCompress()) ?
                ConfigCtx::getCurConfigCtx()->getLongValue(pVhConfNode, "enableBr", 0, 1,
                        1) : 0);
+
+    enableZstd((HttpServerConfig::getInstance().getZstdCompress()) ?
+               ConfigCtx::getCurConfigCtx()->getLongValue(pVhConfNode, "enableZstd", 0, 1,
+                       1) : 0);
     int val = ConfigCtx::getCurConfigCtx()->getLongValue(pVhConfNode, "enableIpGeo", -1, 1, -1);
     if (val == -1)
         val = HttpServer::getInstance().getServerContext().isGeoIpOn();
@@ -1117,10 +1154,15 @@ int HttpVHost::configSecurity(const XmlNode *pVhConfNode)
 int HttpVHost::setAuthCache(const XmlNode *pNode,
                             HashDataCache *pAuth)
 {
-    int timeout = ConfigCtx::getCurConfigCtx()->getLongValue(pNode, "expire",
-                  0, LONG_MAX, 60);
+    // WebAdmin and the shipped configs write "cacheTimeout"; "expire" is the
+    // key older builds read, so it is still accepted when that is absent.
+    const char *pTimeoutTag = "cacheTimeout";
+    if (pNode && !pNode->getChildValue(pTimeoutTag))
+        pTimeoutTag = "expire";
+    int timeout = ConfigCtx::getCurConfigCtx()->getLongValue(pNode,
+                  pTimeoutTag, 0, INT_MAX, 60);
     int maxSize = ConfigCtx::getCurConfigCtx()->getLongValue(pNode,
-                  "maxCacheSize", 0, LONG_MAX, 1024);
+                  "maxCacheSize", 0, INT_MAX, 1024);
     pAuth->setExpire(timeout);
     pAuth->setMaxSize(maxSize);
     return 0;
@@ -1239,16 +1281,26 @@ void HttpVHost::configRewriteMap(const XmlNode *pNode)
             if (!pName || !pLocation)
                 continue;
 
-            char achBuf[1024];
-            const char *p = strchr(pLocation, '$');
-
-            if (p)
+            char location[4 + MAX_PATH_LEN];
+            if (strncasecmp(pLocation, "txt:", 4) == 0
+                || strncasecmp(pLocation, "rnd:", 4) == 0)
             {
-                memmove(achBuf, pLocation, p - pLocation);
-
-                if (ConfigCtx::getCurConfigCtx()->getAbsolute(&achBuf[ p - pLocation], p,
-                        0) == 0)
-                    pLocation = achBuf;
+                ConfigCtx *ctx = ConfigCtx::getCurConfigCtx();
+                char expanded[MAX_PATH_LEN];
+                char *path = location + 4;
+                if (ctx->expandVariable(pLocation + 4, expanded, sizeof(expanded), 1) <= 0
+                    || GPath::getAbsoluteFile(path, MAX_PATH_LEN,
+                              MainServerConfig::getInstance().getServerRoot(), expanded)
+                    || *path != '/')
+                {
+                    LS_ERROR(ctx, "Invalid file location for rewrite map [%s].", pName);
+                    continue;
+                }
+                const char *jailed = ConfigCtx::skipChroot(path);
+                if (jailed != path)
+                    memmove(path, jailed, strlen(jailed) + 1);
+                memcpy(location, pLocation, 4);
+                pLocation = location;
             }
 
             addRewriteMap(pName, pLocation);
@@ -1275,11 +1327,52 @@ int HttpVHost::configRewrite(const XmlNode *pNode)
 
     RewriteRule::setLogger(NULL, TmpLogId::getLogId());
     char *pRules = (char *) pNode->getChildValue("rules");
-    if (pRules)
-        getRootContext().configRewriteRule(getRewriteMaps(), pRules, "");
+    if (pRules && getRootContext().configRewriteRules(getRewriteMaps(),
+                                                      pRules, 0) == 1)
+        deferRules(&getRootContext());
 
 
     return 0;
+}
+
+
+/* The acme.sh hook of an explicit dns-01 is a plain name: dns_ and letters,
+ * digits or underscores, nothing that could be a path or another argument. */
+static bool acme_api_valid(const char *api)
+{
+    if (strncmp(api, "dns_", 4) || !api[4])
+        return false;
+    for (const char *p = api + 4; *p; ++p)
+        if (!isalnum((unsigned char)*p) && *p != '_')
+            return false;
+    return true;
+}
+
+
+/* Whole-entry check of an ACME env setting for dns-01: one or more
+ * NAME="value" pairs separated by white space, the form acmeRequest() splits.
+ * The values are credentials and are never logged. */
+static bool acme_env_valid(const char *p)
+{
+    do
+    {
+        if (!isalpha((unsigned char)*p) && *p != '_')
+            return false;
+        const char *name = p + 1;
+        while (isalnum((unsigned char)*name) || *name == '_')
+            ++name;
+        if (name[0] != '=' || name[1] != '"')
+            return false;
+        const char *closeQuote = strchr(name + 2, '"');
+        if (!closeQuote || closeQuote == name + 2)
+            return false;
+        p = closeQuote + 1;
+        // The next pair must be set off, or acmeRequest() would cut into it.
+        if (*p && !strchr(" \t\n", *p))
+            return false;
+        p += strspn(p, " \t\n");
+    } while (*p);
+    return true;
 }
 
 
@@ -1289,11 +1382,13 @@ int HttpVHost::configAcme(const XmlNode *pNode)
     long long enabled = 0;
     const char *api = NULL;
     const char *env = NULL;
+    const char *challenge = NULL;
     if (pNode)
     {
         enabled = pNode->getLongValue("enabled", 0, 2, 0);
         api = pNode->getChildValue("api");
         env = pNode->getChildValue("env");
+        challenge = pNode->getChildValue("challenge");
     }
     // enabled: 0 = inherit global, 1 = explicit off, 2 = explicit on.
     // Record an explicit off as m_acme==2 (distinct from the unset 0) so the
@@ -1312,15 +1407,52 @@ int HttpVHost::configAcme(const XmlNode *pNode)
     }
     LS_DBG("configAcme, setAcme(1)\n");
     setAcme(1);
+    // An explicit dns-01 is only valid with a usable api and env pair (checked
+    // below); a value that is not understood must not fall back to HTTP-01.
+    int wantChallenge = 0;
+    if (challenge && strcasecmp(challenge, "auto"))
+    {
+        if (!strcasecmp(challenge, "dns-01"))
+            wantChallenge = 1;
+        else
+        {
+            LS_NOTICE("ACME challenge '%s' is not supported for VHost %s, use dns-01 or auto; no certificates will be ordered\n",
+                      challenge, getName());
+            wantChallenge = 2;
+        }
+    }
+    // WebAdmin can only set api and env, so "<hook>:all" in api asks for
+    // dns-01 on every name, the same as "challenge dns-01".  acme.sh hook
+    // names never have a ':'; only the plain hook is kept.
+    AutoStr2 hook;
+    if (api && strchr(api, ':'))
+    {
+        const char *colon = strchr(api, ':');
+        if (!strcasecmp(colon + 1, "all"))
+        {
+            if (wantChallenge == 0)
+                wantChallenge = 1;
+        }
+        else
+        {
+            LS_NOTICE("ACME API %s for VHost %s: only the ':all' suffix is supported; no certificates will be ordered\n",
+                      api, getName());
+            wantChallenge = 2;
+        }
+        hook.setStr(api, colon - api);
+        api = hook.c_str();
+    }
     //const char *domains = pNode->getChildValue("domains");
     //if (domains)
     //    UseAcme::vhostDomains(getName(), domains);
+    bool dnsReady = false;
     if ((api && !env) || (!api && env))
         LS_NOTICE("You must specify an API and an environment spec if you do either one VHost: %s\n", getName());
     else if (api && env)
     {
         AutoStr2 finalEnv;
-        if (strncmp(api, "dns_", 4) || strlen(api) <= 4)
+        if (strncmp(api, "dns_", 4) || strlen(api) <= 4
+            || (wantChallenge == 1 && !acme_api_valid(api)))
             LS_NOTICE("ACME DNS value invalid, it must have a 'dns_' prefix for %s\n", api);
         else
         {
@@ -1332,26 +1464,27 @@ int HttpVHost::configAcme(const XmlNode *pNode)
                 for (iter = list.begin(); iter != list.end(); ++iter)
                 {
                     const XmlNode *pEnvNode = *iter;
-                    LS_DBG("list entry: %s=%s\n", pEnvNode->getName(), pEnvNode->getValue());
+                    // The env values are credentials: never log them.
                     const char *pEnv = pEnvNode->getValue();
                     if (!strcmp(pEnvNode->getName(), "env") && pEnv)
                     {
                         envOk = 0;
-                        LS_DBG("Trying env value: %s\n", pEnv);
                         const char *equals = strchr(pEnv, '=');
                         if (!equals)
                             break;
-                        if (*(equals + 1) != '"' || !(*equals + 2))
+                        if (*(equals + 1) != '"' || !*(equals + 2))
                             break;
                         const char *closeQuote = strchr(equals + 2, '"');
                         if (!closeQuote)
+                            break;
+                        // An explicit dns-01 checks every pair, not the first.
+                        if (wantChallenge == 1 && !acme_env_valid(pEnv))
                             break;
                         envOk = 1;
                         if (!first)
                             finalEnv.append(" ", 1);
                         finalEnv.append(pEnv, pEnvNode->getValueLen());
                         first = 0;
-                        LS_DBG("Using env: %s\n", finalEnv.c_str());
                     }
                 }
             }
@@ -1359,12 +1492,21 @@ int HttpVHost::configAcme(const XmlNode *pNode)
                 LS_NOTICE("ACME environment value is not a space separated title=\"value\" set of variables for %s\n", getName());
             else
             {
-                LS_DBG("ACME for vhost: %s, set api: %s, env: %s\n", getName(), api, finalEnv.c_str());
+                LS_DBG("ACME for vhost: %s, set api: %s\n", getName(), api);
                 setAcmeApi(api);
                 setAcmeEnv(finalEnv.c_str());
+                dnsReady = true;
             }
         }
     }
+    // Only what this pass validated counts, not what the vhost held before.
+    if (wantChallenge == 1 && !dnsReady)
+    {
+        LS_NOTICE("ACME challenge dns-01 needs a valid api and env for VHost %s; no certificates will be ordered\n",
+                  getName());
+        wantChallenge = 2;
+    }
+    setAcmeChallenge(wantChallenge);
     return 0;
 }
 
@@ -1404,31 +1546,19 @@ const XmlNode *HttpVHost::configIndex(const XmlNode *pVhConfNode,
     }
 
     getRootContext().configAutoIndex(pNode);
+
+    //Only expose the customizable static assets; the old PHP application is
+    //neither installed nor mapped, including on upgraded installations.
+    char assetURI[] = "/_autoindex/assets/";
+    HttpContext *assets = configContext(assetURI, HandlerType::HT_NULL,
+                            "$SERVER_ROOT/share/autoindex/assets/", NULL, 1);
+    if (assets)
+    {
+        assets->enableScript(0);
+        assets->setAutoIndex(0);
+        assets->setAutoIndexOff(1);
+    }
     return pNode;
-}
-
-
-int HttpVHost::configIndexFile(const XmlNode *pVhConfNode,
-                               const StringList *pStrList, const char *strIndexURI)
-{
-    const XmlNode *pNode = configIndex(pVhConfNode, pStrList);
-    const char *pUSTag = pNode->getChildValue("autoIndexURI");
-    if (pUSTag)
-        if (*pUSTag != '/')
-        {
-            LS_ERROR(ConfigCtx::getCurConfigCtx(),
-                     "Invalid AutoIndexURI, must be started with a '/'");
-            pUSTag = NULL;
-        }
-    setAutoIndexURI((pUSTag) ? pUSTag : strIndexURI);
-
-    char achURI[] = "/_autoindex/";
-    HttpContext *pContext = configContext(achURI , HandlerType::HT_NULL,
-                                          "$SERVER_ROOT/share/autoindex/", NULL, 1);
-    if (pContext == NULL)
-        return LS_FAIL;
-    pContext->enableScript(1);
-    return 0;
 }
 
 
@@ -1597,28 +1727,40 @@ HttpContext *HttpVHost::configContext(const char *pUri, int type,
 }
 
 static int buildUdsSocket(char *buf, int max_len, const char *pVhostName,
-                          const char *pAppName)
+                          const char *pAppName, int uid = -1)
 {
-    char *p = buf;
+    const char *root = MainServerConfig::getInstance().getServerRoot();
+    int rootLen = strlen(root);
+    while (rootLen > 1 && root[rootLen - 1] == '/')
+        --rootLen;
+    int prefixLen;
+    if (uid >= 0)
+        prefixLen = snprintf(buf, max_len, "uds:/%.*s/extapp-sock/%d/",
+                             rootLen, root, uid);
+    else
+        prefixLen = snprintf(buf, max_len, "uds:/%.*s/extapp-sock/",
+                             rootLen, root);
+    if (prefixLen < 0 || prefixLen >= max_len - 7)
+        return -1;
+    char *p = buf + prefixLen;
     int vhost_len = strlen(pVhostName);
     int app_name_len = strlen(pAppName);
-    if (vhost_len + app_name_len > max_len - 24 - 1)
-        vhost_len = max_len - 24 - app_name_len - 1;
-    memcpy(p, "uds://tmp/lshttpd/", 18);
-    p += 18;
+    int available = max_len - prefixLen - 1 - 5 - 1;
+    if (vhost_len + app_name_len > available)
+        vhost_len = available - app_name_len;
     if (vhost_len < 0)
-        app_name_len += vhost_len;
-    else
     {
-        memcpy(p, pVhostName, vhost_len);
-        p += vhost_len;
+        app_name_len += vhost_len;
+        vhost_len = 0;
     }
+    memcpy(p, pVhostName, vhost_len);
+    p += vhost_len;
     *p++ = ':';
     memcpy(p, pAppName, app_name_len);
     p += app_name_len;
     memcpy(p, ".sock", 6);
     p += 5;
-    for (char *p1 = &buf[18]; *p1; ++p1)
+    for (char *p1 = buf + prefixLen; *p1; ++p1)
     {
         if (*p1 == '/')
             *p1 = '_';
@@ -1780,7 +1922,8 @@ LocalWorker *HttpVHost::addRailsApp(const char *pAppName, const char *appPath,
     lstrncpy(&achFileName[pathLen], "tmp/sockets", sizeof(achFileName) - pathLen);
     //if ( access( achFileName, W_OK ) == -1 )
     {
-        buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName);
+        if (buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName) == -1)
+            return NULL;
     }
     //else
     //{
@@ -2019,7 +2162,8 @@ LocalWorker *HttpVHost::addPythonApp(const char *pAppName, const char *appPath,
     if (pWorker)
         return pWorker;
     pWorker = (LocalWorker *) ExtAppRegistry::addApp(EA_LSAPI, achAppName);
-    buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName);
+    if (buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, getName(), pAppName) == -1)
+        return NULL;
     pWorker->setURL(achName);
 
     achFileName[pathLen] = 0;
@@ -2320,6 +2464,12 @@ LocalWorker *HttpVHost::addNodejsApp(const char *pAppName,
         return NULL;
     }
 
+    // Bun cannot accept() on an inherited fd; it binds its own socket and
+    // LiteSpeed connects by path. Detect it from the runtime binary name.
+    const char *pBinBase = pBinPath ? strrchr(pBinPath, '/') : NULL;
+    pBinBase = pBinBase ? pBinBase + 1 : pBinPath;
+    int is_bun = (pBinBase && strncmp(pBinBase, "bun", 3) == 0);
+
     LocalWorker *pWorker;
     char achAppName[1024];
     char achName[MAX_PATH_LEN];
@@ -2332,7 +2482,9 @@ LocalWorker *HttpVHost::addNodejsApp(const char *pAppName,
     lstrncpy(&achFileName[pathLen], "tmp/sockets", sizeof(achFileName) - pathLen);
     //if ( access( achFileName, W_OK ) == -1 )
     {
-        buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, this->getName(), pAppName);
+        if (buildUdsSocket(achName, LS_UDS_MAX_LEN + 5, this->getName(),
+                           pAppName, is_bun ? getUid() : -1) == -1)
+            return NULL;
     }
     //else
     //{
@@ -2384,6 +2536,20 @@ LocalWorker *HttpVHost::addNodejsApp(const char *pAppName,
         maxIdle = DETACH_MODE_MIN_MAX_IDLE;
     setDetachedAppEnv(config.getEnv(), maxIdle);
 #endif
+
+    // Bun cannot accept() on the listening socket inherited as fd 0, so let it
+    // bind its own socket (in the per-uid dir set above) and have LiteSpeed
+    // connect by path. LSNODE_BIND_SOCKET tells the runner to listen on the
+    // path, not fd 0.
+    if (is_bun)
+    {
+        config.setAppBindSocket(1);
+        config.setInstances(1);     // only one process may bind the socket
+        config.addEnv("LSNODE_BIND_SOCKET=1");
+        LS_NOTICE("[%s] Bun runtime detected for [%s], the application will "
+                  "bind its own socket [%s].", TmpLogId::getLogId(), pAppName,
+                  config.getServerAddr().getUnix());
+    }
 
     achFileName[pathLen] = 0;
     snprintf(achName, MAX_PATH_LEN, "LS_STDERR_LOG=%s/log/stderr.log",
@@ -3039,8 +3205,11 @@ int HttpVHost::configContext(const XmlNode *pContextNode)
         if (val != -1)
             pContext->setGeoIP(val);
         pContext->setIpToLoc(m_rootContext.isIpToLocOn());
-        return pContext->config(getRewriteMaps(), pContextNode, type,
-                                getRootContext(), enableAutoLoadHt());
+        int ret = pContext->config(getRewriteMaps(), pContextNode, type,
+                                   getRootContext(), enableAutoLoadHt());
+        if (pContext->isRulesPending())
+            deferRules(pContext);
+        return ret;
     }
 
     return LS_FAIL;
@@ -3622,9 +3791,7 @@ int HttpVHost::config(const XmlNode *pVhConfNode, int is_uid_set)
 
     LS_DBG_L("[VHost: %s] config acme: %p\n", getName(), p0);
 
-    configIndexFile(pVhConfNode,
-                    (&HttpServer::getInstance())->getIndexFileList(),
-                    MainServerConfig::getInstance().getAutoIndexURI());
+    configIndex(pVhConfNode, HttpServer::getInstance().getIndexFileList());
 
     p0 = pVhConfNode->getChild("customErrorPages", 1);
     if (p0)
@@ -3911,6 +4078,7 @@ HttpVHost *HttpVHost::configVHost(const XmlNode *pNode, const char *pName,
         HttpVHost *pVHnew = new HttpVHost(pName);
         assert(pVHnew != NULL);
         pVHnew->setVhRoot(ConfigCtx::getCurConfigCtx()->getVhRoot());
+        pVHnew->setVhDomain(pDomain);
         pVHnew->followSymLink(ConfigCtx::getCurConfigCtx()->getLongValue(pNode,
                               "allowSymbolLink", 0, 2,
                               HttpServerConfig::getInstance().getFollowSymLink()));
@@ -4183,12 +4351,14 @@ static_file_data_t::~static_file_data_t()
 
 
 void HttpVHost::addUrlStaticFileMatch(StaticFileCacheData *pData,
-                                      const char *url, int urlLen)
+                                      const char *url, int urlLen,
+                                      const struct stat &st)
 {
     static_file_data_t *data = new static_file_data_t;
     data->pData = pData;
     pData->incRef();
     data->tmaccess = DateTime::s_curTime;
+    data->st = st;
     data->url.setStr(url, urlLen);
     GHash::iterator it = m_pUrlStxFileHash->insert(data->url.c_str(), data);
     if (!it)

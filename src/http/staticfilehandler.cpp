@@ -16,6 +16,7 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include "staticfilehandler.h"
+#include "autoindex.h"
 
 #include <http/expiresctrl.h>
 #include <http/handlertype.h>
@@ -394,6 +395,8 @@ int StaticFileHandler::process(HttpSession *pSession,
 {
     int ret;
     HttpReq *pReq = pSession->getReq();
+    if (pReq->getContextState(NATIVE_AUTOINDEX))
+        return AutoIndex::process(pSession);
     HttpResp *pResp = pSession->getResp();
     struct stat &st = pReq->getFileStat();
     int code = pReq->getStatusCode();
@@ -522,12 +525,15 @@ int StaticFileHandler::process(HttpSession *pSession,
 
     char mode = 0;
     if ((pReq->gzipAcceptable() == GZIP_REQUIRED
-         || pReq->brAcceptable() == BR_REQUIRED)
+         || pReq->brAcceptable() == BR_REQUIRED
+         || pReq->zstdAcceptable() == ZSTD_REQUIRED)
         && ((pSession->getSessionHooks()->getFlag(LSI_HKPT_RECV_RESP_BODY)
              | pSession->getSessionHooks()->getFlag(LSI_HKPT_SEND_RESP_BODY))
             & LSI_FLAG_DECOMPRESS_REQUIRED) == 0)
     {
-        mode = (pReq->brAcceptable() == BR_REQUIRED ? SFCD_MODE_BROTLI : 0);
+        mode = (pReq->zstdAcceptable() == ZSTD_REQUIRED ? SFCD_MODE_ZSTD : 0);
+        if (pReq->brAcceptable() == BR_REQUIRED)
+            mode |= SFCD_MODE_BROTLI;
         if (pReq->gzipAcceptable() == GZIP_REQUIRED)
             mode |= SFCD_MODE_GZIP;
     }
@@ -567,6 +573,11 @@ int StaticFileHandler::process(HttpSession *pSession,
             default:
 
                 buildStaticFileHeaders(pResp, pReq, pInfo);
+                if (pECache == pCache->getZstd())
+                {
+                    pResp->addZstdEncodingHeader();
+                    pReq->orZstd(UPSTREAM_ZSTD);
+                }
                 if (pECache == pCache->getBrotli())
                 {
                     pResp->addBrotliEncodingHeader();
@@ -608,7 +619,8 @@ int StaticFileHandler::process(HttpSession *pSession,
             HttpVHost *host = (HttpVHost *)pSession->getReq()->getVHost();
             host->addUrlStaticFileMatch(pInfo->getFileData(),
                                         pReq->getUrlStaticFileCacheKey(),
-                                        pReq->getUrlStaticFileCacheKeyLen());
+                                        pReq->getUrlStaticFileCacheKeyLen(),
+                                        pReq->getFileStat());
             LS_DBG_L( pSession->getLogSession(), "[static file cache] create cache." );
         }
         else
@@ -723,6 +735,10 @@ static int buildRangeHeaders(HttpSession *pSession, HttpRange &range)
 
 static int sendMultipart(HttpSession *pSession, HttpRange &range)
 {
+    // HEAD cannot drain a range through flushBody(), so finish after headers.
+    if (pSession->isNoRespBody())
+        return pSession->endResponse(1);
+
     off_t iRemain;
     int  ret = 0;
     SendFileInfo *pData = pSession->getSendFileInfo();
@@ -797,7 +813,6 @@ static int processRange(HttpSession *pSession, HttpReq *pReq,
     int ret = range->parse(pRange, pPool);
     if (ret)
     {
-        pReq->setContentLength(pCache->getFileSize());
         ls_xpool_free(pPool, range);
         if (ret == SC_416)    //Range unsatisfiable
         {

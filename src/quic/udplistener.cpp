@@ -976,11 +976,12 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
     LS_DBG_L(this, "%s: %u unique cid%.*s", __func__,
         n_uniq_cids, n_uniq_cids != 1, "s");
 
-    ShmCidPidInfo *pids = (ShmCidPidInfo *)alloca(sizeof(ShmCidPidInfo) * ((n_uniq_cids) ? (n_uniq_cids) : 1));
-    pid_t *uniq_pids = (pid_t *)alloca(sizeof(pid_t) * ((n_uniq_cids) ? (n_uniq_cids) : 1));
-    unsigned *cid2packet_counts = (unsigned *)alloca(sizeof(unsigned) * ((n_uniq_cids) ? (n_uniq_cids) : 1));
-    signed char *unknown_cids = (signed char *)alloca(sizeof(signed char) * ((n_uniq_cids) ? (n_uniq_cids) : 1));
-    CidInfo **cid_infos = (CidInfo **)alloca(sizeof(CidInfo *) * ((n_uniq_cids) ? (n_uniq_cids) : 1));
+    int n_cid_alloc = n_uniq_cids ? n_uniq_cids : 1;
+    ShmCidPidInfo *pids = (ShmCidPidInfo *)alloca(sizeof(ShmCidPidInfo) * n_cid_alloc);
+    pid_t *uniq_pids = (pid_t *)alloca(sizeof(pid_t) * n_cid_alloc);
+    unsigned *cid2packet_counts = (unsigned *)alloca(sizeof(unsigned) * n_cid_alloc);
+    signed char *unknown_cids = (signed char *)alloca(sizeof(signed char) * n_cid_alloc);
+    UdpListener **cid_listeners = (UdpListener **)alloca(sizeof(UdpListener *) * n_cid_alloc);
     int have_unknown_cids, have_cached_cids;
 
     memset(pids, 0, sizeof(*pids) * n_uniq_cids);
@@ -997,7 +998,7 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
              */
             assert(iter.second()->shmInfo.pid == QuicEngine::getpid());
             pids[n] = iter.second()->shmInfo;
-            cid_infos[n] = iter.second();
+            cid_listeners[n] = iter.second()->listener;
             unknown_cids[n] = 0;
             ++have_cached_cids;
         }
@@ -1006,7 +1007,7 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
             pids[n].pid = 0;    /* This signifies unknown pid to lookupCIDPids()
                                  * and to maybeUpdateLruCidItems().
                                  */
-            cid_infos[n] = NULL;
+            cid_listeners[n] = NULL;
             unknown_cids[n] = 1;
             have_unknown_cids = 1;
         }
@@ -1050,7 +1051,7 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
     {
         if (pids[ uniq_cid_idxs[n]].pid == QuicEngine::getpid())
         {
-            if (cid_infos[uniq_cid_idxs[n]] == NULL)
+            if (cid_listeners[uniq_cid_idxs[n]] == NULL)
             {
                 if (!lsquic_is_valid_hs_packet(this->getEngine()->getEngine(),
                               packet_bufs[n]->data, packet_bufs[n]->data_len))
@@ -1058,10 +1059,11 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
                     maybe_have_bad_cids = 1;
                     continue;
                 }
-                cid_infos[uniq_cid_idxs[n]] = updateCidListenerMap(
-                    &uniq_cids[ uniq_cid_idxs[n] ], &pids[uniq_cid_idxs[n]]);
+                cid_listeners[uniq_cid_idxs[n]] = updateCidListenerMap(
+                    &uniq_cids[ uniq_cid_idxs[n] ],
+                    &pids[uniq_cid_idxs[n]])->listener;
             }
-            s = feedOwnedPacketToEngine(cid_infos[uniq_cid_idxs[n]]->listener,
+            s = feedOwnedPacketToEngine(cid_listeners[uniq_cid_idxs[n]],
                                                                 packet_bufs[n]);
             cid2packet_counts[ uniq_cid_idxs[n] ] += s == 0;
             maybe_have_bad_cids |= s != 0;
@@ -1126,7 +1128,7 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
             {
                 LS_DBG_LC(this, "%s: clean up bad CID %" CID_FMT, __func__,
                          CID_BITS(&uniq_cids[n]));
-                if (cid_infos[n])
+                if (cid_listeners[n])
                 {
                     it = s_sCidListenerMap->find(&uniq_cids[n]);
                     if (it)
@@ -1134,10 +1136,6 @@ void UdpListener::processPacketsInBatch(struct read_ctx *rctx)
                         CidInfo *pInfo = it.second();
                         s_sCidListenerMap->erase(it);
                         delete pInfo;
-                    }
-                    else
-                    {
-                        assert(it);
                     }
                 }
                 bad_cids[n_bad_cids++] = uniq_cids[n];
@@ -1558,7 +1556,13 @@ UdpListener::~UdpListener()
 //         releaseSomePacketsToSHM();
 // #endif
     cleanupPacketsIn();
-//    m_reusePortFds.releaseObjects();
+    if (getfd() != -1)
+    {
+        MultiplexerFactory::getMultiplexer()->remove(this);
+        if (m_reusePortFds.size() == 0 || m_reusePortFds[0] != getfd())
+            close(getfd());
+        setfd(-1);
+    }
 }
 
 

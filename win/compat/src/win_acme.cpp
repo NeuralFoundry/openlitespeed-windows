@@ -596,9 +596,9 @@ struct Http
     }
 };
 
-EC_KEY *new_key()
+EC_KEY *new_key(int nid = NID_X9_62_prime256v1)
 {
-    EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    EC_KEY *k = EC_KEY_new_by_curve_name(nid);
     if (k && !EC_KEY_generate_key(k))
     {
         EC_KEY_free(k);
@@ -636,7 +636,7 @@ EC_KEY *load_key(const S &path, bool create)
     }
     if (!create)
         return NULL;
-    EC_KEY *k = new_key();
+    EC_KEY *k = new_key(NID_secp384r1);
     if (k && !write_file(path, key_pem(k)))
     {
         say(1, "cannot write %s", path.c_str());
@@ -676,7 +676,8 @@ struct Acme
 {
     Http http;
     EC_KEY *key = NULL;
-    S jwk, thumb, kid, nonce;
+    S jwk, thumb, kid, nonce, alg = "ES256";
+    int csize = 32;
     J dir;
 
     ~Acme()
@@ -687,29 +688,45 @@ struct Acme
     bool use_key(EC_KEY *k)
     {
         key = k;
-        unsigned char pt[65];
-        if (EC_POINT_point2oct(EC_KEY_get0_group(k), EC_KEY_get0_public_key(k), POINT_CONVERSION_UNCOMPRESSED, pt,
-                               sizeof(pt), NULL)
-            != sizeof(pt))
+        int nid = EC_GROUP_get_curve_name(EC_KEY_get0_group(k));
+        const char *crv;
+        if (nid == NID_X9_62_prime256v1)
+            crv = "P-256", csize = 32, alg = "ES256";
+        else if (nid == NID_secp384r1)
+            crv = "P-384", csize = 48, alg = "ES384";
+        else
+        {
+            say(1, "the ACME account key must be P-256 or P-384");
             return false;
-        jwk = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + b64u(pt + 1, 32) + "\",\"y\":\"" + b64u(pt + 33, 32)
-              + "\"}";
+        }
+        unsigned char pt[97];
+        size_t n = (size_t)csize * 2 + 1;
+        if (EC_POINT_point2oct(EC_KEY_get0_group(k), EC_KEY_get0_public_key(k), POINT_CONVERSION_UNCOMPRESSED, pt,
+                               n, NULL)
+            != n)
+            return false;
+        jwk = "{\"crv\":\"" + S(crv) + "\",\"kty\":\"EC\",\"x\":\"" + b64u(pt + 1, csize) + "\",\"y\":\""
+              + b64u(pt + 1 + csize, csize) + "\"}";
         thumb = sha256_b64u(jwk);
         return true;
     }
 
     S sign(const S &data)
     {
-        unsigned char h[SHA256_DIGEST_LENGTH], rs[64];
-        SHA256((const uint8_t *)data.data(), data.size(), h);
-        ECDSA_SIG *sig = ECDSA_do_sign(h, sizeof(h), key);
+        unsigned char h[SHA384_DIGEST_LENGTH], rs[96];
+        size_t hlen = csize == 48 ? SHA384_DIGEST_LENGTH : SHA256_DIGEST_LENGTH;
+        if (csize == 48)
+            SHA384((const uint8_t *)data.data(), data.size(), h);
+        else
+            SHA256((const uint8_t *)data.data(), data.size(), h);
+        ECDSA_SIG *sig = ECDSA_do_sign(h, hlen, key);
         if (!sig)
             return S();
         const BIGNUM *r, *s;
         ECDSA_SIG_get0(sig, &r, &s);
-        bool ok = BN_bn2bin_padded(rs, 32, r) && BN_bn2bin_padded(rs + 32, 32, s);
+        bool ok = BN_bn2bin_padded(rs, csize, r) && BN_bn2bin_padded(rs + csize, csize, s);
         ECDSA_SIG_free(sig);
-        return ok ? b64u(rs, sizeof(rs)) : S();
+        return ok ? b64u(rs, (size_t)csize * 2) : S();
     }
 
     static S problem(const Resp &r)
@@ -763,7 +780,7 @@ struct Acme
         {
             if (nonce.empty() && !fresh_nonce())
                 return false;
-            S prot = "{\"alg\":\"ES256\",\"nonce\":" + jstr(nonce) + ",\"url\":" + jstr(url) + ","
+            S prot = "{\"alg\":" + jstr(alg) + ",\"nonce\":" + jstr(nonce) + ",\"url\":" + jstr(url) + ","
                      + (withJwk ? "\"jwk\":" + jwk : "\"kid\":" + jstr(kid)) + "}";
             S p64 = b64u(prot), b64 = payload.empty() ? S() : b64u(payload), sig = sign(p64 + "." + b64);
             if (sig.empty())
@@ -1092,6 +1109,46 @@ bool set_acme_on(const S &conf)
 
 }
 
+extern "C" int ols_acme_rekey(const char *configDir, const char *serverUrl, ols_acme_log_fn log)
+{
+    g_log = log;
+    S cfg = configDir, keyFile = cfg + "\\account.key", prev = keyFile + ".ols-prev";
+    if (!exists(keyFile) && exists(prev))
+    {
+        say(0, "putting back the account key %s that an unfinished switch set aside", prev.c_str());
+        if (!MoveFileExW(W(prev).c_str(), W(keyFile).c_str(), MOVEFILE_WRITE_THROUGH))
+        {
+            say(1, "cannot rename %s (error %lu)", prev.c_str(), GetLastError());
+            return -1;
+        }
+    }
+    EC_KEY *k = load_key(keyFile, false);
+    if (!k)
+        return -1;
+    int nid = EC_GROUP_get_curve_name(EC_KEY_get0_group(k));
+    EC_KEY_free(k);
+    if (nid == NID_secp384r1)
+        return 0;
+    if (!MoveFileExW(W(keyFile).c_str(), W(prev).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        say(1, "cannot set aside %s (error %lu)", keyFile.c_str(), GetLastError());
+        return -1;
+    }
+    say(0, "moving the ACME account to a P-384 key, the old key is kept as %s", prev.c_str());
+    Acme acme;
+    if (setup(acme, cfg, server_url(serverUrl), true)
+        && acme.account(admin_email(cfg + "\\..\\..\\httpd_config.conf"), true))
+    {
+        say(0, "the ACME account now has a P-384 key, thumbprint %s", acme.thumb.c_str());
+        return 1;
+    }
+    say(1, "keeping the account key %s: no P-384 account was registered", keyFile.c_str());
+    if (!MoveFileExW(W(prev).c_str(), W(keyFile).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        say(1, "cannot rename %s back (error %lu)", prev.c_str(), GetLastError());
+    return -1;
+}
+
+
 extern "C" int ols_acme_order(const char *configDir, const char *serverUrl, const char *domain,
                               const char *const *names, int nnames, const char *alts, ols_acme_log_fn log)
 {
@@ -1122,7 +1179,7 @@ extern "C" int ols_acme_order(const char *configDir, const char *serverUrl, cons
         for (auto &u : az->a)
             if (u.t == J::STR && !acme.authorize(u.s))
                 return 1;
-    EC_KEY *ck = new_key();
+    EC_KEY *ck = new_key(NID_secp384r1);
     if (!ck)
         return 1;
     S csr = make_csr(ck, all), keyPem = key_pem(ck);
@@ -1184,7 +1241,7 @@ extern "C" int ols_acme_order(const char *configDir, const char *serverUrl, cons
     time_t now = time(NULL), renew = (time_t)(nb + (na - nb) * 2 / 3);
     S dir = cfg + "\\certs\\" + dom + "_ecc", base = dir + "\\" + dom;
     S conf = "Le_Domain='" + dom + "'\nLe_Alt='" + S(alts && *alts ? alts : "no") + "'\nLe_Webroot='stateless'\n"
-             + "Le_Keylength='ec-256'\nLe_OrderFinalize='" + finalize + "'\nLe_LinkOrder='" + orderUrl
+             + "Le_Keylength='ec-384'\nLe_OrderFinalize='" + finalize + "'\nLe_LinkOrder='" + orderUrl
              + "'\nLe_LinkCert='" + certUrl + "'\nLe_CertCreateTime='" + std::to_string((long long)now)
              + "'\nLe_CertCreateTimeStr='" + iso_time(now) + "'\nLe_NextRenewTimeStr='" + iso_time(renew)
              + "'\nLe_NextRenewTime='" + std::to_string((long long)renew) + "'\n";

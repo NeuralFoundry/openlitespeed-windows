@@ -10,6 +10,7 @@ use LSWebAdmin\Config\Validation\ExtAppPostTableValidationRule;
 use LSWebAdmin\Config\Validation\ListenerPostTableValidationRule;
 use LSWebAdmin\Config\Validation\PasswordPostTableValidationRule;
 use LSWebAdmin\Config\Validation\ThrottlePostTableValidationRule;
+use LSWebAdmin\Config\Validation\WorkerVaultPostTableValidationRule;
 use LSWebAdmin\I18n\DMsg;
 use LSWebAdmin\Product\Current\DAttr;
 use LSWebAdmin\Product\Current\Service;
@@ -222,6 +223,7 @@ class CValidation
 				new PasswordPostTableValidationRule(),
 				new ExtAppPostTableValidationRule(),
 				new ThrottlePostTableValidationRule(),
+				new WorkerVaultPostTableValidationRule(),
 			];
 		}
 
@@ -824,7 +826,11 @@ class CValidation
         if (isset($_SESSION[self::BLOCK_CMD_SESSION_KEY])) {
             $n = $_SESSION[self::BLOCK_CMD_SESSION_KEY] + 1;
             if ($n > 5) {
+                // End the session here: login.php only shows the notice and
+                // keeps valid sessions on ?failed=1 so a stray link cannot log out.
+                CAuthorizer::singleton()->clear();
                 header('location:/login.php?failed=1');
+                exit();
             }
             $_SESSION[self::BLOCK_CMD_SESSION_KEY] = $n;
         } else {

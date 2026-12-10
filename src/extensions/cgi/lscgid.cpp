@@ -30,10 +30,13 @@
 #include <util/fdpass.h>
 #include <util/stringtool.h>
 #include <http/httpserverconfig.h>
+#include <http/serverprocessconfig.h>
+#include <main/mainserverconfig.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +55,7 @@
 #include "cgroupconn.h"
 #include "cgroupuse.h"
 #include "ns.h"
+#include "nsnosandbox.h"
 #include "nsopts.h" // For DEBUG_MESSAGE
 #include "use_bwrap.h"
 #include <sys/prctl.h>
@@ -329,30 +333,16 @@ static int set_uid_gid(uid_t uid, gid_t gid)
     //{
     //    return LS_FAIL;
     //}
-    struct passwd *pw = getpwuid(uid);
     rv = setgid(gid);
     if (rv == -1)
     {
         log_cgi_error("lscgid: setgid()", NULL, NULL);
         return LS_FAIL;
     }
-    if (pw && (pw->pw_gid == gid))
+    if (rootcheck_set_account_groups(uid, gid) == -1)
     {
-        rv = initgroups(pw->pw_name, gid);
-        if (rv == -1)
-        {
-            log_cgi_error("lscgid: initgroups()", NULL, NULL);
-            return LS_FAIL;
-        }
-    }
-    else
-    {
-        rv = setgroups(1, &gid);
-        if (rv == -1)
-        {
-            log_cgi_error("lscgid: setgroups()", NULL, NULL);
-            return LS_FAIL;
-        }
+        log_cgi_error("lscgid: setgroups()", NULL, NULL);
+        return LS_FAIL;
     }
     rv = setuid(uid);
     if (rv == -1)
@@ -596,19 +586,126 @@ static int cgroup_process(lscgid_t *pCGI)
 #endif
 
 
+// An "appBindSocket" application (e.g. Bun) bind()s its own listening unix
+// socket instead of accepting on an inherited fd. It runs suEXEC'd as the site
+// owner and cannot create the socket in the server-owned socket directory, so
+// while we are still root here we create the per-uid directory it binds in. The
+// server signals this mode with LSNODE_BIND_SOCKET=1 and gives the socket path
+// in LSNODE_SOCKET (the directory is <...>/<uid>/<sock>). The site owner runs
+// only after the privilege drop, so it cannot influence what we do here.
+//
+// Security: the socket path arrives via the (potentially injectable) env, so we
+// do NOT trust it blindly -- the directory's basename must equal the signed
+// req->m_uid. Combined with the parent socket directory not being site-writable
+// and O_NOFOLLOW, that keeps a forged LSNODE_BIND_SOCKET from making us touch
+// the shared socket directory or any path outside this user's own per-uid
+// directory, so it is safe to adopt-and-enforce a pre-existing directory (the
+// worker may have created it already to write the detached pid file).
+//
+// Returns 0 on success or when the mode is not requested (no-op for normal
+// CGI/PHP), -1 on failure for an appBindSocket request. Exposed so the
+// namespace/bwrap paths can call it too if needed.
+int prepare_app_bind_socket_dir(lscgid_t *pCGI)
+{
+    // LSNODE_BIND_SOCKET / LSNODE_SOCKET were captured in process_req_data().
+    const char *sock = pCGI->m_pAppSock;
+    if (!pCGI->m_appBindSock || !sock || *sock != '/')
+        return 0;
+
+    // Directory holding the socket, prefixed with the chroot root if any (we
+    // run before chroot, so we must address it on the host filesystem).
+    char path[4096];
+    int n;
+    if (pCGI->m_pChroot && pCGI->m_data.m_chrootPathLen > 1)
+        n = snprintf(path, sizeof(path), "%s%s", pCGI->m_pChroot, sock);
+    else
+        n = snprintf(path, sizeof(path), "%s", sock);
+    if (n <= 0 || n >= (int)sizeof(path))
+        return -1;
+    char *slash = strrchr(path, '/');
+    if (!slash || slash == path)
+        return -1;
+    *slash = '\0';      // path = directory
+
+    // Pin the directory to the signed request uid: its basename must be the
+    // decimal uid. This stops a forged socket path from making us create/chown
+    // the shared directory or an arbitrary location.
+    char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char uidstr[32];
+    snprintf(uidstr, sizeof(uidstr), "%u", (unsigned)pCGI->m_data.m_uid);
+    if (strcmp(base, uidstr) != 0)
+    {
+        ls_stderr("lscgid (%d): appBindSocket dir [%s] is not the per-uid "
+                  "directory for uid %s, ignored.\n", (int)getpid(), path,
+                  uidstr);
+        return -1;
+    }
+
+    // Group the directory by the server worker gid (with set-gid so the socket
+    // inherits it) so the web server worker -- which is in that group, not the
+    // site owner's group -- can traverse it and connect to the socket.
+    gid_t worker_gid = ServerProcessConfig::getInstance().getGid();
+
+    // Create the directory if it is not there yet. The server worker may have
+    // created it already (it needs the directory to exist before this, e.g. to
+    // write the detached pid file), so EEXIST is expected; either way we enforce
+    // the ownership and mode below. The basename pinning above plus the parent
+    // not being site-writable keep this confined to the user's own directory,
+    // and O_NOFOLLOW prevents a swapped-in symlink from redirecting us.
+    if (mkdir(path, 0750) == -1 && errno != EEXIST)
+    {
+        ls_stderr("lscgid (%d): appBindSocket mkdir(%s): %s\n",
+                  (int)getpid(), path, strerror(errno));
+        return -1;
+    }
+    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd == -1)
+    {
+        ls_stderr("lscgid (%d): appBindSocket open(%s): %s\n",
+                  (int)getpid(), path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(dfd, &st) == -1 || !S_ISDIR(st.st_mode))
+    {
+        close(dfd);
+        return -1;
+    }
+    // owner = site uid (binds the socket); group = worker gid with the set-gid
+    // bit so the socket inherits the worker group. 02770: owner and group rwx
+    // (the group is the server worker, which connects and also manages the pid
+    // file / cleans up stale sockets), no world access. Enforce this even on a
+    // pre-existing directory so a wrong owner/group/mode is corrected.
+    if (fchown(dfd, pCGI->m_data.m_uid, worker_gid) == -1)
+    {
+        ls_stderr("lscgid (%d): appBindSocket fchown(%s): %s\n",
+                  (int)getpid(), path, strerror(errno));
+        close(dfd);
+        return -1;
+    }
+    if (fchmod(dfd, S_ISGID | S_IRWXU | S_IRWXG) == -1)
+    {
+        ls_stderr("lscgid (%d): appBindSocket fchmod(%s): %s\n",
+                  (int)getpid(), path, strerror(errno));
+        close(dfd);
+        return -1;
+    }
+    close(dfd);
+    return 0;
+}
+
+
 static int execute_cgi(lscgid_t *pCGI)
 {
     char ch;
     uint32_t pid = (uint32_t)getpid();
 
-    /* Detached command mode executes request-supplied shell text rather than
-     * the executable path carried by the request.  There is therefore no
-     * filesystem object whose ownership can authorize running it as root. */
-    if (geteuid() == 0 && pCGI->m_data.m_uid == 0 &&
-        **pCGI->m_argv == '&')
+    if (!s_uid &&
+        ServerProcessConfig::getInstance().isDedicatedWorkerUid(pCGI->m_data.m_uid))
     {
         static char reason[] =
-            "lscgid: detached command execution is forbidden as root";
+            "lscgid: applications cannot run as the dedicated worker UID";
         errno = EACCES;
         set_cgi_error(reason, NULL);
         return 403;
@@ -616,6 +713,12 @@ static int execute_cgi(lscgid_t *pCGI)
 
     setsid();
     //applyLimits(&pCGI->m_data);
+
+    // Create the per-uid socket directory for an appBindSocket app while still
+    // root and before any exec path (namespace, bwrap, or the normal drop+exec
+    // below all happen after this). No-op for normal CGI/PHP.
+    if (prepare_app_bind_socket_dir(pCGI) == -1)
+        return 500;
 
 #if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
     if (pCGI->m_cgroup && pCGI->m_data.m_uid != 0)
@@ -718,21 +821,9 @@ static int execute_cgi(lscgid_t *pCGI)
         }
     }
     *(pCGI->m_argv[0]) = ch;
-    if (ch == '&')
-    {
-        static char shell_path[] = "/bin/sh";
-        static const char sHeader[] = "Status: 200\r\n\r\n";
-        writeall(STDOUT_FILENO, sHeader, sizeof(sHeader) - 1);
-        pCGI->m_pCGIDir = shell_path;
-        pCGI->m_argv[0] = shell_path;
-    }
-    else
-    {
-        //pCGI->m_argv[0] = strdup( pCGI->m_pCGIDir );
-        pCGI->m_argv[0] = pCGI->m_pCGIDir;
-    }
+    pCGI->m_argv[0] = pCGI->m_pCGIDir;
 
-    int path_rc = check_root_exec_path(pCGI);
+    int path_rc = check_root_exec_path(pCGI, 1);
     if (path_rc)
         return path_rc;
 
@@ -870,6 +961,12 @@ static int process_req_data(lscgid_t *cgi_req)
                 --cgi_req->m_data.m_nenv;
                 cgi_req->m_ns = strtol(p + LS_NS_LEN + 1, NULL, 10);
             }
+            // appBindSocket markers: recorded but kept in env (the app reads
+            // them to decide where/whether to bind its own listening socket).
+            else if (strncmp(p, "LSNODE_SOCKET=", 14) == 0)
+                cgi_req->m_pAppSock = p + 14;
+            else if (strncmp(p, "LSNODE_BIND_SOCKET=", 19) == 0)
+                cgi_req->m_appBindSock = (char)atoi(p + 19);
         }
         p += len;
         if (p > pEnd)
@@ -1511,6 +1608,19 @@ sighandler_t my_signal(int sig, sighandler_t f)
 }
 
 
+static void load_root_exec_list(void)
+{
+    char path[PATH_MAX];
+
+    snprintf(path, sizeof(path), "%s%s",
+             MainServerConfig::getInstance().getServerRoot(),
+             ROOTCHECK_ROOT_EXEC_CONF);
+    if (rootcheck_load_root_exec_list(path))
+        ls_stderr("lscgid: %s is not used, only built-in executables may "
+                  "run as root\n", path);
+}
+
+
 int lscgid_main(int fd, char *argv0, const char *secret, char *pSock,
                 const char *stderrLogPath, int stderrLogFd)
 {
@@ -1525,6 +1635,15 @@ int lscgid_main(int fd, char *argv0, const char *secret, char *pSock,
     my_signal(SIGUSR1, sigusr1);
     signal(SIGPIPE, SIG_IGN);
     s_uid = geteuid();
+    if (s_uid == 0)
+    {
+        load_root_exec_list();
+#if defined(linux) || defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
+        ServerProcessConfig &procConf = ServerProcessConfig::getInstance();
+        if (procConf.isDedicatedWorkerUid(procConf.getWrkUid()))
+            nsnosandbox_refuse_uid(procConf.getWrkUid());
+#endif
+    }
     rootcheck_set_error_callback(set_cgi_error);
 
     memcpy(s_pSecret, secret, sizeof(s_pSecret));

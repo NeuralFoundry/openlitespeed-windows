@@ -17,14 +17,19 @@
 *****************************************************************************/
 #include "hashdatacache.h"
 
-#include <lsr/ls_fileio.h>
+#include <lsr/ls_odc.h>
+#include <util/gpath.h>
+#include <util/datetime.h>
+#include <util/ni_fio.h>
 #include <util/keydata.h>
 #include <util/pool.h>
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 
 HashDataCache::~HashDataCache()
@@ -57,21 +62,78 @@ void DataStore::setDataStoreURI(const char *pURI)
 }
 
 
-int FileStore::isStoreChanged(long time)
+#if defined(__APPLE__)
+#define ST_MTIME_NSEC(st)   ((st)->st_mtimespec.tv_nsec)
+#define ST_CTIME_NSEC(st)   ((st)->st_ctimespec.tv_nsec)
+#else
+#define ST_MTIME_NSEC(st)   ((st)->st_mtim.tv_nsec)
+#define ST_CTIME_NSEC(st)   ((st)->st_ctim.tv_nsec)
+#endif
+
+
+/*
+ * Tells one version of the file from another: a replacing rename changes
+ * the inode, ctime catches an mtime restored by touch or cp -p, and
+ * sub-second times catch rewrites within the same second.
+ */
+static int isSameFile(const struct stat *p1, const struct stat *p2)
 {
-    long curTime = ::time(NULL);
-    if (curTime != m_lastCheckTime)
+    return p1->st_ino == p2->st_ino && p1->st_dev == p2->st_dev
+           && p1->st_size == p2->st_size
+           && p1->st_mtime == p2->st_mtime
+           && ST_MTIME_NSEC(p1) == ST_MTIME_NSEC(p2)
+           && p1->st_ctime == p2->st_ctime
+           && ST_CTIME_NSEC(p1) == ST_CTIME_NSEC(p2);
+}
+
+
+/*
+ * Records what stat() saw, NULL if the file could not be stat()ed. Any
+ * difference from the last observation, including the file going missing
+ * or coming back, starts a new generation.
+ */
+void FileStore::updateIdentity(const struct stat *pSt)
+{
+    if (pSt)
+    {
+        if (m_iHaveStat && isSameFile(&m_st, pSt))
+            return;
+        m_st = *pSt;
+        m_iHaveStat = 1;
+    }
+    else
+    {
+        if (!m_iHaveStat)
+            return;
+        m_iHaveStat = 0;
+    }
+    newGeneration();
+}
+
+
+static int openStoreFile(const char *pPath)
+{
+    uint32_t rule = (*pPath == '/') ? GPath::linkRule()
+                    : (uint32_t)LS_ODC_LINK_ALWAYS;
+    return ls_odc_open_file(pPath, strlen(pPath), rule);
+}
+
+
+int FileStore::isStoreChanged(int gen)
+{
+    // Check at most once per second of server time, opening the file the
+    // way open() does so a file open() would refuse counts as missing.
+    if (DateTime::s_curTime != m_lastCheckTime)
     {
         struct stat st;
-        m_lastCheckTime = curTime;
-        if (ls_fio_stat(getDataStoreURI(), &st) == -1)
-            return LS_FAIL;
-        if (m_modifiedTime != st.st_mtime)
-            return 1;
+        m_lastCheckTime = DateTime::s_curTime;
+        int fd = openStoreFile(getDataStoreURI());
+        int ok = (fd != -1 && fstat(fd, &st) == 0);
+        if (fd != -1)
+            ::close(fd);
+        updateIdentity(ok ? &st : NULL);
     }
-    if (time < m_modifiedTime)
-        return 1;
-    return 0;
+    return gen != getGeneration();
 }
 
 
@@ -79,15 +141,23 @@ int FileStore::open()
 {
     if (m_pFile == NULL)
     {
+        // The identity comes from the file that is read, so the data is
+        // tagged with the generation of that file.
+        int fd = openStoreFile(getDataStoreURI());
         struct stat st;
-        if (ls_fio_stat(getDataStoreURI(), &st) == -1)
-            return errno;
-        if (S_ISDIR(st.st_mode))
-            return EINVAL;
-        m_pFile = fopen(getDataStoreURI(), "r");
-        if (m_pFile == NULL)
-            return errno;
-        m_modifiedTime = st.st_mtime;
+        if (fd != -1 && fstat(fd, &st) == 0
+            && (m_pFile = fdopen(fd, "r")) != NULL)
+        {
+            updateIdentity(&st);
+            return 0;
+        }
+        int err = errno;
+        if (fd != -1)
+            ::close(fd);
+        // A failed open must not leave negative cache entries tied to an
+        // identity forever. The next stat/open will revalidate it.
+        updateIdentity(NULL);
+        return err;
     }
     return 0;
 }

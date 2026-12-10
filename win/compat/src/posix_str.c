@@ -288,7 +288,15 @@ FILE *ols_fdopen(int fd, const char *mode)
         errno = EMFILE;
         return NULL;
     }
-    f = _fdopen(crt, mode);
+    if (!strchr(mode, 'b') && !strchr(mode, 't') && strlen(mode) < 8)
+    {
+        char bmode[10];
+        strcpy(bmode, mode);
+        strcat(bmode, "b");
+        f = _fdopen(crt, bmode);
+    }
+    else
+        f = _fdopen(crt, mode);
     if (!f)
     {
         _close(crt);

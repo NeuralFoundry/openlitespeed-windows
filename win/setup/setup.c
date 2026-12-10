@@ -26,9 +26,9 @@
 #include "phpdetect.h"
 
 #define PRODUCT       L"OpenLiteSpeed for Windows"
-#define VERSION       L"1.9.4"
+#define VERSION       L"1.9.6"
 #ifndef OLS_RELEASE
-#define OLS_RELEASE "1.9.4"
+#define OLS_RELEASE "1.9.6"
 #endif
 #define WIDEN2(x) L##x
 #define WIDEN(x) WIDEN2(x)

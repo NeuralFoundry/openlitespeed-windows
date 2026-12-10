@@ -63,14 +63,45 @@ static int writePid(int fd, pid_t pid)
 }
 
 
+// True if pPidFile is a link, a non-regular file or a file with other
+// links, none of which a PID file can be.
+static bool isBadPidEntry(const char *pPidFile)
+{
+    struct stat st;
+    return lstat(pPidFile, &st) == 0
+           && (!S_ISREG(st.st_mode) || st.st_nlink != 1);
+}
+
+
 int PidFile::openPidFile(const char *pPidFile)
 {
     //closePidFile();
-    if (m_iFd == -1)
+    for (int attempt = 0; attempt < 2 && m_iFd == -1; ++attempt)
     {
-        m_iFd  = ls_fio_open(pPidFile, O_WRONLY | O_CREAT, 0644);
+        m_iFd  = ls_fio_open(pPidFile,
+                            O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0644);
         if (m_iFd != -1)
-            fcntl(m_iFd, F_SETFD,  FD_CLOEXEC);
+        {
+            struct stat st;
+            if (fstat(m_iFd, &st) == -1 || !S_ISREG(st.st_mode)
+                || st.st_nlink != 1 || st.st_uid != geteuid())
+            {
+                close(m_iFd);
+                m_iFd = -1;
+                errno = EPERM;
+            }
+            else
+                fcntl(m_iFd, F_SETFD, FD_CLOEXEC);
+        }
+        if (m_iFd == -1)
+        {
+            int err = errno;
+            if (!isBadPidEntry(pPidFile) || unlink(pPidFile) == -1)
+            {
+                errno = err;
+                break;
+            }
+        }
     }
     return m_iFd;
 }

@@ -49,6 +49,7 @@ char      **s_nosandbox_arr_link = NULL; /* At the end of no_sandbox and sorted.
 int         s_nosandbox_force_symlink = 0;
 char       *s_nosandbox_name = NULL;
 int         s_nosandbox_added = 0;
+static uid_t s_nosandbox_refused_uid = (uid_t)-1;
 
 char *s_bwrap_var[] = {
     BWRAP_VAR_COPY,
@@ -255,30 +256,16 @@ static int set_uid_gid(uid_t uid, gid_t gid)
     int rv;
 
     DEBUG_MESSAGE("set_uid_gid: %d/%d\n", uid, gid);
-    struct passwd *pw = getpwuid(uid);
     rv = setgid(gid);
     if (rv == -1)
     {
         ls_stderr("Cannot set gid for child: %s\n", strerror(errno));
         return -1;
     }
-    if (pw && (pw->pw_gid == gid))
+    if (rootcheck_set_account_groups(uid, gid) == -1)
     {
-        rv = initgroups(pw->pw_name, gid);
-        if (rv == -1)
-        {
-            ls_stderr("Cannot do initgroups: %s\n", strerror(errno));
-            return -1;
-        }
-    }
-    else
-    {
-        rv = setgroups(1, &gid);
-        if (rv == -1)
-        {
-            ls_stderr("Cannot do setgroups: %s\n", strerror(errno));
-            return -1;
-        }
+        ls_stderr("Cannot do setgroups: %s\n", strerror(errno));
+        return -1;
     }
     rv = setuid(uid);
     if (rv == -1)
@@ -671,6 +658,13 @@ static int new_sandbox_conn(int socket_in)
                       cr.uid, cr.gid);
         ls_stderr("hostexec: refusing connection from privileged peer "
                   "(pid=%d uid=%d gid=%d)\n", cr.pid, cr.uid, cr.gid);
+        close(socket_in);
+        return -1;
+    }
+    if (cr.uid == s_nosandbox_refused_uid)
+    {
+        ls_stderr("hostexec: refusing connection from the dedicated worker "
+                  "UID (pid=%d uid=%d)\n", cr.pid, cr.uid);
         close(socket_in);
         return -1;
     }
@@ -1093,6 +1087,12 @@ static int nodef()
     return 1;
 }
 
+void nsnosandbox_refuse_uid(uid_t uid)
+{
+    s_nosandbox_refused_uid = uid;
+}
+
+
 int nsnosandbox_init()
 {
     if (s_nosandbox)
@@ -1108,7 +1108,7 @@ int nsnosandbox_init()
         s_nosandbox_force_symlink = 1;
     }
     snprintf(filename, sizeof(filename), NOSANDBOX_CONF, pathname);
-    FILE *fh = fopen(filename, "r");
+    FILE *fh = ns_fopen_for_read(filename);
     int use_default = 0;
     if (!fh)
     {
@@ -1118,7 +1118,7 @@ int nsnosandbox_init()
         DEBUG_MESSAGE("Error reading hostexec file: %s: %s, ok to not be there\n", 
                       filename, strerror(errno));
         snprintf(filename, sizeof(filename), NOSANDBOX2_CONF, pathname);
-        fh = fopen(filename, "r");
+        fh = ns_fopen_for_read(filename);
         if (!fh)
         {
             if (errno == ENOENT && no_def1)

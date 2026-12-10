@@ -20,6 +20,7 @@
 #include "cacheentry.h"
 #include "cachehash.h"
 #include "dirhashcachestore.h"
+#include <main/workerstoredirs.h>
 
 #include <limits.h>
 #include <ls.h>
@@ -41,12 +42,14 @@
 #include <util/gpath.h>
 
 #include <http/httpserverconfig.h>
+#include <http/httpcgitool.h>
 #include <http/httpreq.h>
 #include <http/httpheader.h>
 #include <http/httpsession.h>
 #include <http/httpvhost.h>
 #include <http/httpmime.h>
 #include <http/serverprocessconfig.h>
+#include <main/mainserverconfig.h>
 #include <util/autostr.h>
 #include <sys/uio.h>
 #include <zlib.h>
@@ -68,8 +71,9 @@
 #define VALMAXSIZE          4096
 #define MAX_HEADER_LEN      16384
 #define Z_BUF_SIZE          16384
-#define CACHE_STORE_PATH_RESERVE (5 /* priv/ */ + 6 /* x/x/x/ */ \
-                                  + 2 * HASH_KEY_LEN + 4 /* .tmp */ + 1)
+#define CACHE_STORE_PATH_RESERVE (12 /* w<uid>/ */ + 5 /* priv/ */ \
+                                  + 6 /* x/x/x/ */ + 2 * HASH_KEY_LEN \
+                                  + 4 /* .tmp */ + 1)
 
 /////////////////////////////////////////////////////////////////////////////
 extern lsi_module_t MNAME;
@@ -236,24 +240,40 @@ static lsi_config_key_t paramArray[] =
     {NULL, 0, 0} //Must have NULL in the last item
 };
 
-//Update permission of the dest to the same of the src
-static void matchDirectoryPermissions(const char *dir)
+static int matchDirectoryPermissions(int fd, const char *dir, int created)
 {
     ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
-    chown(dir, procConfig.getUid(), procConfig.getGid());
-    chmod(dir, S_ISGID | 0770);
+    int ret = GPath::adoptServerDir(fd, procConfig.getUid(),
+                                    procConfig.getGid(), S_ISGID | 0770,
+                                    created);
+    if (ret == 1)
+        g_api->log(NULL, LSI_LOG_WARN,
+                   "[%s]storage directory [%s] is owned by root and was left "
+                   "unchanged; give it to the server user if caching fails.\n",
+                   ModuleNameStr, dir);
+    else if (ret == -1)
+        g_api->log(NULL, LSI_LOG_ERROR,
+                   "[%s]refuse storage directory [%s]: %s. It must be a real "
+                   "directory owned by the server user or root.\n",
+                   ModuleNameStr, dir, strerror(errno));
+    return ret == -1 ? LS_FAIL : LS_OK;
 }
 
 
-static int createCachePath(const char *path, int mode)
+static int openStorageDir(const char *path, int mode, int *pCreated)
 {
-    struct stat st;
-    if (stat(path, &st) == -1)
-    {
-        if (GPath::createMissingPath((char *)path, mode) == -1)
-            return LS_FAIL;
-    }
-    return LS_OK;
+    int fd = GPath::openServerDir(path, mode, GPath::linkRule(), pCreated);
+    if (fd != -1)
+        return fd;
+    if (errno == EACCES || errno == ELOOP)
+        g_api->log(NULL, LSI_LOG_ERROR,
+                   "[%s]refuse storage directory [%s]: a symbolic link on its "
+                   "path is not allowed.\n", ModuleNameStr, path);
+    else
+        g_api->log(NULL, LSI_LOG_ERROR,
+                   "[%s]parseConfig failed to create directory [%s]: %s.\n",
+                   ModuleNameStr, path, strerror(errno));
+    return LS_FAIL;
 }
 
 
@@ -267,6 +287,43 @@ static void house_keeping_cb(const void *p)
         //g_api->log(NULL, LSI_LOG_DEBUG, "[%s]house_keeping_cb with store %p.\n",
         //           ModuleNameStr, pStore);
     }
+}
+
+
+//Opens the store root in the opened storage directory fd, which it takes
+//over, and appends the store directory, if any, to path.
+static int openStoreRoot(int fd, char *path, size_t size)
+{
+    WorkerStoreDirs::noteStorageDir(fd, path);
+    int storeFd = WorkerStoreDirs::openStore(fd, path, size, S_ISGID | 0770);
+    if (storeFd == -1)
+        g_api->log(NULL, LSI_LOG_ERROR,
+                   "[%s]cannot prepare the worker store in storage directory "
+                   "[%s]: %s; caching is disabled for it.\n", ModuleNameStr,
+                   path, strerror(errno));
+    return storeFd;
+}
+
+
+//Creates a store on the opened storage root fd, which it takes over.
+//Returns NULL, with the fd closed, if the cache manager cannot start.
+static DirHashCacheStore *newStore(const char *path, int fd)
+{
+    DirHashCacheStore *pStore = new DirHashCacheStore;
+    pStore->setStorageRoot(path);
+    pStore->setRootFd(fd);
+    WorkerStoreDirs::lockStore(fd);
+    if (pStore->initManager(fd, ServerProcessConfig::getInstance().getWrkUid())
+        == LS_FAIL)
+    {
+        g_api->log(NULL, LSI_LOG_ERROR,
+                   "[%s]cannot start the cache manager in storage directory "
+                   "[%s]; caching is disabled for it.\n", ModuleNameStr, path);
+        delete pStore;
+        return NULL;
+    }
+    g_api->set_timer(10*1000, 1, house_keeping_cb, pStore);
+    return pStore;
 }
 
 
@@ -330,22 +387,28 @@ static int parseStoragePath(CacheConfig *pConfig, const char *pValStr,
         memcpy(cachePath + iCachePathLen, pValStr, valLen);
         cachePath[iCachePathLen + valLen + 0] = '/';
         cachePath[iCachePathLen + valLen + 1] = '\0';
-
-        if (createCachePath(cachePath, 0770) == -1)
+        if (MainServerConfig::getInstance().getConfTestMode())
         {
-            g_api->log(NULL, LSI_LOG_ERROR,
-                       "[%s]parseConfig failed to create directory [%s].\n",
-                       ModuleNameStr, cachePath);
+            delete []pBak;
+            return 0;
         }
-        else
-        {
-            matchDirectoryPermissions(cachePath);
-            pConfig->setStore(new DirHashCacheStore);
-            pConfig->getStore()->setStorageRoot(cachePath);
-            pConfig->getStore()->initManager();
-            pConfig->setOwnStore(1);
-            g_api->set_timer(10*1000, 1, house_keeping_cb, pConfig->getStore());
 
+        int created;
+        int fd = openStorageDir(cachePath, 0770, &created);
+        if (fd != -1
+            && matchDirectoryPermissions(fd, cachePath, created) != LS_OK)
+        {
+            close(fd);
+            fd = -1;
+        }
+        if (fd != -1)
+            fd = openStoreRoot(fd, cachePath, sizeof(cachePath));
+        DirHashCacheStore *pStore = (fd != -1) ? newStore(cachePath, fd)
+                                                : NULL;
+        if (pStore)
+        {
+            pConfig->setStore(pStore);
+            pConfig->setOwnStore(1);
             g_api->log(NULL, LSI_LOG_DEBUG,
                        "[%s]parseConfig setStoragePath [%s] for level %d[name: %s].\n",
                        ModuleNameStr, cachePath, level, name);
@@ -538,23 +601,24 @@ static int parseLine(CacheConfig *pConfig, int param_id,
 
 static void verifyStoreReady(CacheConfig *pConfig)
 {
-    if (pConfig->getStore())
+    if (pConfig->getStore()
+        || MainServerConfig::getInstance().getConfTestMode())
         return ;
 
-    pConfig->setStore(new DirHashCacheStore);
-    if (pConfig->getStore())
+    char defaultCachePath[max_file_len];
+    snprintf(defaultCachePath, sizeof(defaultCachePath), "%s%s",
+             g_api->get_server_root(), CACHEMODULEROOT);
+    int created;
+    int fd = openStorageDir(defaultCachePath, 0755, &created);
+    if (fd != -1)
+        fd = openStoreRoot(fd, defaultCachePath, sizeof(defaultCachePath));
+    DirHashCacheStore *pStore = (fd != -1) ? newStore(defaultCachePath, fd)
+                                            : NULL;
+    if (pStore)
     {
-        char defaultCachePath[max_file_len];
-        snprintf(defaultCachePath, sizeof(defaultCachePath), "%s%s",
-                 g_api->get_server_root(), CACHEMODULEROOT);
-        pConfig->getStore()->setStorageRoot((const char *)defaultCachePath);
-        pConfig->getStore()->initManager();
+        pConfig->setStore(pStore);
         pConfig->setOwnStore(1);
-        g_api->set_timer(10*1000, 1, house_keeping_cb, pConfig->getStore());
     }
-    else
-        g_api->log(NULL, LSI_LOG_ERROR,
-                   "Cache verifyStoreReady failed to alloc memory.\n");
 }
 
 /**
@@ -2011,6 +2075,11 @@ static int createEntry(lsi_param_t *rec)
                                  pContextConfig->getMaxStale());
         myData->pConfig = pContextConfig;
     }
+    if (!myData->pConfig || !myData->pConfig->getStore())
+    {
+        clearHooks(rec->session);
+        return 0;
+    }
 
 
     count = g_api->get_resp_header(rec->session,
@@ -2049,6 +2118,27 @@ static int createEntry(lsi_param_t *rec)
         g_api->log(rec->session, LSI_LOG_DEBUG,
                    "[%s] cacheTofile to be cancelled for HEAD request.\n",
                    ModuleNameStr);
+        return 0;
+    }
+
+    //A stored body can only be labelled gzip or br on a hit, so do not
+    //store any other encoding, e.g. zstd, deflate or a list like "br, zstd",
+    //including a list split across repeated fields.
+    struct iovec encodingIov[2] = {{NULL, 0}, {NULL, 0}};
+    int encodingCount = g_api->get_resp_header(rec->session,
+                        LSI_RSPHDR_CONTENT_ENCODING, NULL, 0, encodingIov, 2);
+    const char *pEncoding = (const char *)encodingIov[0].iov_base;
+    int encodingLen = encodingIov[0].iov_len;
+    int encoding = HttpCgiTool::parseContentEncoding(pEncoding, encodingLen);
+    if (encodingCount > 1
+        || (encodingCount == 1 && encodingLen > 0
+            && encoding != UPSTREAM_ENCODING_GZIP
+            && encoding != UPSTREAM_ENCODING_BR))
+    {
+        clearHooks(rec->session);
+        g_api->log(rec->session, LSI_LOG_DEBUG,
+                   "[%s] cacheTofile to be cancelled for Content-Encoding "
+                   "\"%.*s\".\n", ModuleNameStr, encodingLen, pEncoding);
         return 0;
     }
 
@@ -2787,12 +2877,6 @@ static void checkFileUpdateWithCache(lsi_param_t *rec, MyMData *myData)
 
 MyMData *createMData(lsi_param_t *rec)
 {
-    MyMData *myData = new MyMData;
-    assert(myData);
-
-    memset((void *) myData, 0, sizeof(MyMData));
-    g_api->set_module_data(rec->session, &MNAME, LSI_DATA_HTTP, (void *)myData);
-
     CacheConfig *pConfig = (CacheConfig *)g_api->get_config(
                                rec->session, &MNAME);
     if (!pConfig)
@@ -2802,7 +2886,16 @@ MyMData *createMData(lsi_param_t *rec)
                    ModuleNameStr);
         return NULL;
     }
+    if (!pConfig->getStore())
+    {
+        g_api->log(rec->session, LSI_LOG_DEBUG,
+                   "[%s] no cache storage, skip.\n", ModuleNameStr);
+        return NULL;
+    }
 
+    MyMData *myData = new MyMData;
+    assert(myData);
+    memset((void *) myData, 0, sizeof(MyMData));
     int flag = getControlFlag(pConfig);
     myData->cacheCtrl.init(flag, pConfig->getDefaultAge(), pConfig->getMaxStale());
     myData->pConfig = pConfig;
@@ -2830,6 +2923,7 @@ MyMData *createMData(lsi_param_t *rec)
         myData->pOrgUri = uri;
     }
 
+    g_api->set_module_data(rec->session, &MNAME, LSI_DATA_HTTP, (void *)myData);
     return myData;
 }
 
@@ -2873,6 +2967,12 @@ static int checkAssignHandler(lsi_param_t *rec)
     {
         g_api->log(rec->session, LSI_LOG_DEBUG,
                    "[%s] checkAssignHandler no configuration.\n", ModuleNameStr);
+        return bypassUrimapHook(rec, myData);
+    }
+    if (!pConfig->getStore())
+    {
+        g_api->log(rec->session, LSI_LOG_DEBUG,
+                   "[%s] checkAssignHandler no cache storage.\n", ModuleNameStr);
         return bypassUrimapHook(rec, myData);
     }
 
@@ -3320,7 +3420,7 @@ static void processPurge2(const lsi_session_t *session,
     CacheStore *pStore = NULL;
     MyMData *myData = (MyMData *)g_api->get_module_data(session, &MNAME,
                       LSI_DATA_HTTP);
-    if (myData)
+    if (myData && myData->pConfig)
         pStore = myData->pConfig->getStore();
     else
     {
@@ -3449,10 +3549,10 @@ static void updateCacheEntry(CacheConfig *pConfig, CacheEntry *pEntry, int tmpfd
     pConfig->getStore()->publish(pEntry);
 }
 
-static void closeTmpFile(int fd, const char *path)
+static void closeTmpFile(CacheStore *pStore, int fd, const char *path)
 {
     close(fd);
-    unlink(path);
+    pStore->unlinkFile(path);
 }
 
 static void toggleGzipState(MyMData *myData, int needCompressType)
@@ -3505,7 +3605,7 @@ static void toggleGzipState(MyMData *myData, int needCompressType)
          * Even the state is updating, try to remove it
          */
         struct stat sb;
-        if (stat(tmppath, &sb) != -1)
+        if (pConfig->getStore()->statFile(tmppath, &sb) != -1)
         {
             if((long)DateTime_s_curTime - (long)sb.st_ctime < 360)
                 exit (0);
@@ -3515,11 +3615,12 @@ static void toggleGzipState(MyMData *myData, int needCompressType)
                            "[%s] toggleGzipState processing too long %ld seconds.\n",
                            ModuleNameStr,
                            (long)DateTime_s_curTime - (long)sb.st_ctime);
-                unlink(tmppath);
+                pConfig->getStore()->unlinkFile(tmppath);
             }
         }
 
-        int tmpfd = ::open(tmppath, O_RDWR | O_CREAT | O_TRUNC | O_EXCL, 0760);
+        int tmpfd = pConfig->getStore()->openFile(tmppath,
+                                    O_RDWR | O_CREAT | O_TRUNC | O_EXCL, 0760);
         if (tmpfd == -1)
         {
             g_api->log(NULL, LSI_LOG_DEBUG,
@@ -3535,7 +3636,7 @@ static void toggleGzipState(MyMData *myData, int needCompressType)
         {
             g_api->log(NULL, LSI_LOG_ERROR, "[%s] toggleGzipState alloc"
                         " memory for zstream error.\n", ModuleNameStr);
-            closeTmpFile(tmpfd, tmppath);
+            closeTmpFile(pConfig->getStore(), tmpfd, tmppath);
             exit (0);
         }
 
@@ -3543,7 +3644,7 @@ static void toggleGzipState(MyMData *myData, int needCompressType)
         if (initZstream(zstream, compress))
         {
             delete zstream;
-            closeTmpFile(tmpfd, tmppath);
+            closeTmpFile(pConfig->getStore(), tmpfd, tmppath);
             g_api->log(NULL, LSI_LOG_ERROR, "[%s]toggleGzipState initZstream"
                         " error.\n", ModuleNameStr);
             exit (0);
@@ -3562,7 +3663,7 @@ static void toggleGzipState(MyMData *myData, int needCompressType)
         if (buff == (unsigned char *)(-1))
         {
             uninitZstream(zstream, compress);
-            closeTmpFile(tmpfd, tmppath);
+            closeTmpFile(pConfig->getStore(), tmpfd, tmppath);
             g_api->log(NULL, LSI_LOG_ERROR, "[%s] toggleGzipState mmap"
                         " error.\n", ModuleNameStr);
             exit (0);
@@ -3585,7 +3686,7 @@ static void toggleGzipState(MyMData *myData, int needCompressType)
         if (ret <= 0)
         {
             //failed
-            closeTmpFile(tmpfd, tmppath);
+            closeTmpFile(pConfig->getStore(), tmpfd, tmppath);
             g_api->log(NULL, LSI_LOG_ERROR, "[%s] toggleGzipState compressbuf"
                         " error.\n", ModuleNameStr);
         }

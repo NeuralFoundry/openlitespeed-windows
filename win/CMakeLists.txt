@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(openlitespeed VERSION 1.9.4 LANGUAGES C CXX)
+project(openlitespeed VERSION 1.9.6 LANGUAGES C CXX)
 
 get_filename_component(OLS_TOP "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(OLS_SRC "${OLS_TOP}/src")
@@ -33,7 +33,7 @@ add_compile_definitions(
     _CRT_DECLARE_NONSTDC_NAMES=0 _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS _CRT_RAND_S
     _WINSOCK_DEPRECATED_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
     PCRE2_STATIC XML_STATIC HAVE_BORINGSSL OPENSSL_NO_CXX DISABLE_OBJ_POOL
-    USE_UDNS USE_BROTLI LS_WINDOWS ENABLE_IPTOGEO2 USE_IP2LOCATION
+    USE_UDNS USE_BROTLI USE_ZSTD LS_WINDOWS ENABLE_IPTOGEO2 USE_IP2LOCATION
 )
 
 configure_file("${OLS_SRC}/config.h.cmake" "${PROJECT_BINARY_DIR}/src/config.h")
@@ -149,8 +149,9 @@ target_link_options(openlitespeed PRIVATE /STACK:8388608 /OPT:REF /OPT:ICF /WHOL
 target_link_libraries(openlitespeed
     ${OLS_LIBS} lsquic lsbcrypt olscompat olsimport
     "${DEPS}/lib/ssl.lib" "${DEPS}/lib/crypto.lib" "${DEPS}/lib/decrepit.lib"
-    "${DEPS}/lib/zs.lib" "${DEPS}/lib/pcre2-8-static.lib" "${DEPS}/lib/libexpatMT.lib"
+    "${DEPS}/lib/zs.lib" "${DEPS}/lib/pcre2-posix-static.lib" "${DEPS}/lib/pcre2-8-static.lib" "${DEPS}/lib/libexpatMT.lib"
     "${DEPS}/lib/brotlienc.lib" "${DEPS}/lib/brotlidec.lib" "${DEPS}/lib/brotlicommon.lib"
+    "${DEPS}/lib/zstd_static.lib"
     "${DEPS}/lib/udns.lib" "${DEPS}/lib/maxminddb.lib" "${DEPS}/lib/IP2Location.lib"
     "${DEPS}/lib/luajit.lib"
     "${DEPS}/lib/modsecurity.lib" "${DEPS}/lib/injection.lib" "${DEPS}/lib/mbedcrypto.lib"

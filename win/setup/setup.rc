@@ -4,8 +4,8 @@
 1 ICON "../res/ols.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,9,4,0
-PRODUCTVERSION 1,9,4,0
+FILEVERSION 1,9,6,0
+PRODUCTVERSION 1,9,6,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,9 +14,9 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "FileDescription", "OpenLiteSpeed for Windows Setup"
-            VALUE "FileVersion", "1.9.4"
+            VALUE "FileVersion", "1.9.6"
             VALUE "ProductName", "OpenLiteSpeed for Windows"
-            VALUE "ProductVersion", "1.9.4"
+            VALUE "ProductVersion", "1.9.6"
         END
     END
     BLOCK "VarFileInfo"

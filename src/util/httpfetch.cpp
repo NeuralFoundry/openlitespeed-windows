@@ -539,10 +539,13 @@ int HttpFetch::connectSSL()
                      getLoggerId());
             endReq(ret);
         }
-        else if (errno == EIO)
-            LS_DBG_M(m_pLogger, "HttpFetch[%d]:: SSL_connect() failed!: %s",
-                    getLoggerId(), SslError().what());
-
+        else if (errno == EIO || errno == ECONNRESET)
+        {
+            LS_ERROR(m_pLogger, "HttpFetch[%d]:: SSL_connect() failed!: errno: %d,  %s",
+                    getLoggerId(), errno, SslError().what());
+            ret = ERROR_SOCKET_ERROR;
+            endReq(ERROR_SOCKET_ERROR);
+        }
         break;
     }
 
@@ -975,10 +978,10 @@ int HttpFetch::getLine(char *&p, char *pEnd,
         {
             if (pLineEnd - p + m_resHeaderBuf.size() < 8192)
             {
-                m_resHeaderBuf.append(p, pLineEnd - p);
+                m_resHeaderBuf.append(p, pLineEnd - p + 1);
                 p = pLineEnd + 1;
                 pLineBegin = m_resHeaderBuf.begin();
-                pLineEnd = m_resHeaderBuf.end();
+                pLineEnd = m_resHeaderBuf.end() - 1;
                 m_resHeaderBuf.clear();
                 if (m_iEnableDebug)
                     m_pLogger->info("HttpFetch[%d] Combined pLineBegin: %p, pLineEnd: %p",
@@ -995,7 +998,7 @@ int HttpFetch::getLine(char *&p, char *pEnd,
         }
         if (pLineBegin)
         {
-            if (*(pLineEnd - 1) == '\r')
+            if (pLineEnd > pLineBegin && *(pLineEnd - 1) == '\r')
                 --pLineEnd;
             *pLineEnd = 0;
         }
@@ -1139,7 +1142,8 @@ int HttpFetch::recvResp()
                 }
                 if (pLineBegin)
                 {
-                    if (memcmp(pLineBegin, "HTTP/1.", 7) != 0)
+                    if (pLineEnd - pLineBegin < 12
+                        || memcmp(pLineBegin, "HTTP/1.", 7) != 0)
                     {
                         endReq(ERROR_HTTP_PROTOL_ERROR);
                         return -1;

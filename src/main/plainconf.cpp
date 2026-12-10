@@ -24,6 +24,7 @@
 #include <util/autobuf.h>
 #include <util/gpointerlist.h>
 #include <util/hashstringmap.h>
+#include <util/ni_fio.h>
 #include <log4cxx/logger.h>
 #include <log4cxx/logsession.h>
 #include <util/xmlnode.h>
@@ -100,6 +101,7 @@ plainconfKeywords plainconf::sKeywords[] =
     {"cgidsock",                                 NULL},
     {"cgirlimit",                                NULL},
     {"cgroups",                                  NULL},
+    {"challenge",                                NULL},
     {"checksymbollink",                          NULL},
     {"chrootmode",                               NULL},
     {"chrootpath",                               NULL},
@@ -147,6 +149,8 @@ plainconfKeywords plainconf::sKeywords[] =
     {"enablespdy",                               NULL},
     {"enablestapling",                           NULL},
     {"enablestderrlog",                          NULL},
+    {"enablezstd",                                NULL},
+    {"enablezstdcompress",                        NULL},
     {"env",                                      NULL},
     {"errcode",                                  NULL},
     {"errorlog",                                 NULL},
@@ -357,6 +361,8 @@ plainconfKeywords plainconf::sKeywords[] =
     {"websocket",                                NULL},
     {"websocketlist",                            NULL},//!!
     {"workers",                                  NULL},
+    {"workeruser",                               NULL},
+    {"workervault",                              NULL},
     {"workingdir",                               NULL},
     {"zconfadclist",                             NULL},
     {"zconfauth",                                NULL},
@@ -365,6 +371,9 @@ plainconfKeywords plainconf::sKeywords[] =
     {"zconfname",                                NULL},
     {"zconfportlist",                            NULL},
     {"zconfsend",                                NULL},
+    {"zstdautoupdatestatic",                      NULL},
+    {"zstdcompresslevel",                         NULL},
+    {"zstdstaticcompresslevel",                   NULL},
 
 
     {"disableinitlogrotation",                   NULL},
@@ -1382,7 +1391,7 @@ void plainconf::loadConfFile(const char *path)
 #endif
         if (!pBuf)
         {
-            FILE *fp = fopen(path, "r");
+            FILE *fp = nio_fopen_for_read(path);
             if (fp == NULL)
             {
                 logToMem(LOG_LEVEL_ERR, "Cannot open configuration file: %s", path);

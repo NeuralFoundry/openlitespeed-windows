@@ -21,6 +21,7 @@
 #define LS_DBG_OR_ERROR LS_DBG_L
 #endif
 #include "httpreq.h"
+#include "handlerfactory.h"
 
 #include <http/htaccessacl.h>
 #include <http/accesscache.h>
@@ -45,10 +46,13 @@
 
 #include "staticfilecachedata.h"
 #include <log4cxx/logger.h>
+#include <lsr/ls_fcntl.h>
 #include <lsr/ls_fileio.h>
 #include <lsr/ls_hash.h>
+#include <lsr/ls_odc.h>
 #include <lsr/ls_strtool.h>
 #include <lsr/ls_xpool.h>
+#include <h2/h2connection.h>
 #include <h2/unpackedheaders.h>
 #include <ssi/ssiruntime.h>
 #include <util/blockbuf.h>
@@ -61,9 +65,25 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <sys/syscall.h>
+
+#ifndef SYS_openat2
+#ifdef __NR_openat2
+#define SYS_openat2 __NR_openat2
+#else
+#define SYS_openat2 437
+#endif
+#endif
+#endif
 
 #include <limits>
 #include <new>
@@ -71,6 +91,317 @@
 
 
 #define URL_INDEX_PAD 32
+
+#ifdef __linux__
+#define LS_RESOLVE_NO_MAGICLINKS 0x02
+#define LS_RESOLVE_NO_SYMLINKS   0x04
+#define LS_RESOLVE_BENEATH       0x08
+
+struct ls_open_how
+{
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+
+//Request path resolution is single-threaded per worker.  Once an old kernel
+//reports ENOSYS, avoid repeating that failed syscall on every cache miss.
+static int s_openat2Available = 1;
+
+
+static int openWithResolve(int baseFd, const char *path, int flags,
+                           unsigned resolve)
+{
+    if (!s_openat2Available)
+    {
+        errno = ENOSYS;
+        return -1;
+    }
+    struct ls_open_how how = {};
+    how.flags = flags;
+    how.resolve = resolve;
+    int fd = syscall(SYS_openat2, baseFd, path, &how, sizeof(how));
+    if (fd == -1 && errno == ENOSYS)
+        s_openat2Available = 0;
+    return fd;
+}
+
+
+static int openNoSymlinkAt(int baseFd, const char *pPath)
+{
+    const char *p = pPath;
+    int dirFd = baseFd;
+
+    for (;;)
+    {
+        while (*p == '/')
+            ++p;
+        if (!*p)
+        {
+            if (dirFd != baseFd)
+                close(dirFd);
+            errno = EISDIR;
+            return -1;
+        }
+
+        const char *pEnd = p;
+        while (*pEnd && *pEnd != '/')
+            ++pEnd;
+        int len = pEnd - p;
+        if (len > NAME_MAX)
+        {
+            if (dirFd != baseFd)
+                close(dirFd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        if (len == 2 && p[0] == '.' && p[1] == '.')
+        {
+            if (dirFd != baseFd)
+                close(dirFd);
+            errno = EPERM;
+            return -1;
+        }
+
+        char name[NAME_MAX + 1];
+        memcpy(name, p, len);
+        name[len] = 0;
+        while (*pEnd == '/')
+            ++pEnd;
+        int final = !*pEnd;
+        int flags = O_CLOEXEC | O_NOFOLLOW;
+        if (final)
+            flags |= O_RDONLY | O_NONBLOCK;
+        else
+            flags |= O_PATH | O_DIRECTORY;
+
+        int fd = openat(dirFd, name, flags);
+        int err = errno;
+        if (dirFd != baseFd)
+            close(dirFd);
+        if (fd == -1)
+        {
+            errno = err;
+            return -1;
+        }
+        if (final)
+            return fd;
+        dirFd = fd;
+        p = pEnd;
+    }
+}
+#endif
+
+
+static int staticFileOpenError(int err)
+{
+    switch (err)
+    {
+    case EACCES:
+    case ELOOP:
+    case EPERM:
+    case EXDEV:
+        return SC_403;
+    case ENOENT:
+    case ENOTDIR:
+        return SC_404;
+    case EMFILE:
+    case ENFILE:
+        return SC_503;
+    default:
+        return SC_500;
+    }
+}
+
+
+static int isPathWithin(const char *pPath, int pathLen,
+                        const char *pRoot, int rootLen)
+{
+    while (rootLen > 1 && pRoot[rootLen - 1] == '/')
+        --rootLen;
+    if (pathLen < rootLen || strncmp(pPath, pRoot, rootLen) != 0)
+        return 0;
+    return rootLen == 1 || pathLen == rootLen || pPath[rootLen] == '/';
+}
+
+
+static int isPathWithinConfiguredRoot(const char *pPath, int pathLen,
+                                      const char *pRoot, int rootLen)
+{
+    if (!pRoot || rootLen == 0)
+        return 0;
+    if (isPathWithin(pPath, pathLen, pRoot, rootLen))
+        return 1;
+    char resolved[MAX_BUF_SIZE];
+    if (!realpath(pRoot, resolved))
+        return 0;
+    return isPathWithin(pPath, pathLen, resolved, strlen(resolved));
+}
+
+
+static const HttpContext *getTrustedPathContext(const HttpContext *pContext)
+{
+    while (pContext->isAutoContext() && pContext->getParent())
+        pContext = pContext->getParent();
+    return pContext;
+}
+
+
+//A restrained vhost may follow links anywhere under its vhost root, e.g. a
+//Laravel public/storage link into storage/app/public, but not beyond it.
+//The document root and configured context locations stay trusted for
+//vhosts that place them outside the vhost root.
+static int isPathWithinTrustedRoot(const char *pPath, int pathLen,
+                                   const HttpVHost *pVHost,
+                                   const HttpContext *pContext)
+{
+    const AutoStr2 *pVhRoot = pVHost->getVhRoot();
+    //An empty root would match every absolute path.
+    if (pVhRoot->len() > 0
+        && isPathWithinConfiguredRoot(pPath, pathLen, pVhRoot->c_str(),
+                                      pVhRoot->len()))
+        return 1;
+
+    const AutoStr2 *pDocRoot = pVHost->getDocRoot();
+    if (isPathWithinConfiguredRoot(pPath, pathLen, pDocRoot->c_str(),
+                                   pDocRoot->len()))
+        return 1;
+
+    pContext = getTrustedPathContext(pContext);
+    return isPathWithinConfiguredRoot(pPath, pathLen,
+                                      pContext->getLocation(),
+                                      pContext->getLocationLen());
+}
+
+#ifdef __linux__
+//Return the length of a configured root in the physical spelling of path.
+static int physicalRootPrefix(const char *path, int len, const char *root)
+{
+    if (!root || !*root)
+        return 0;
+    char physical[PATH_MAX];
+    if (!realpath(root, physical))
+        return 0;
+    int n = strlen(physical);
+    return isPathWithin(path, len, physical, n) ? n : 0;
+}
+
+
+//A relative link between vhost subdirectories, e.g. Laravel's
+//public/storage -> ../storage/app/public, resolves beneath the vhost root
+//in one lookup.
+static int openBeneathVhRoot(const char *pPath, int pathLen,
+                             const char *pBase, const AutoStr2 *pVhRoot)
+{
+    const char *pRoot = pVhRoot->c_str();
+    int rootLen = pVhRoot->len();
+    while (rootLen > 1 && pRoot[rootLen - 1] == '/')
+        --rootLen;
+    if (rootLen <= 1 || rootLen >= PATH_MAX || pBase - pPath <= rootLen
+        || !isPathWithin(pPath, pathLen, pRoot, rootLen))
+    {
+        errno = EXDEV;
+        return -1;
+    }
+    char root[PATH_MAX];
+    memcpy(root, pRoot, rootLen);
+    root[rootLen] = 0;
+    int rootFd = ::open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd == -1)
+        return -1;
+    int fd = openWithResolve(rootFd, pPath + rootLen + 1,
+                             O_RDONLY | O_CLOEXEC | O_NONBLOCK,
+                             LS_RESOLVE_BENEATH | LS_RESOLVE_NO_MAGICLINKS);
+    int err = errno;
+    close(rootFd);
+    errno = err;
+    return fd;
+}
+
+
+static int openWithoutLinks(int dirFd, const char *path, int flags)
+{
+    unsigned resolve = LS_RESOLVE_NO_SYMLINKS;
+    if (dirFd != AT_FDCWD)
+        resolve |= LS_RESOLVE_BENEATH;
+    int fd = openWithResolve(dirFd, path, flags | O_CLOEXEC, resolve);
+    if (fd != -1 || (errno != ENOSYS && errno != EINVAL))
+        return fd;
+    if (dirFd != AT_FDCWD)
+        return openNoSymlinkAt(dirFd, path);
+    if (flags & O_DIRECTORY)
+        return ls_odc_open_dir(path, strlen(path), LS_ODC_LINK_NEVER);
+    return ls_odc_open_file(path, strlen(path), LS_ODC_LINK_NEVER);
+}
+
+
+//If this lookup succeeds, the pathname is already in physical form.
+static int openDirectStaticFile(const char *path)
+{
+    if (*path != '/' || strstr(path, "//") || strstr(path, "/."))
+        return -1;
+    return openWithResolve(AT_FDCWD, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC
+                           | O_NOCTTY, LS_RESOLVE_NO_SYMLINKS);
+}
+
+
+//realpath supplies a candidate name. Open its components without following
+//links and bind it to the request fd before using it for a policy decision.
+static int openCheckedStaticFile(const char *path, const HttpVHost *vhost,
+                                 const HttpContext *context, DeniedDir *denied,
+                                 bool mappedBeneathRoot)
+{
+    if (mappedBeneathRoot && (!vhost->restrained()
+        || isPathWithinTrustedRoot(path, strlen(path), vhost, context)))
+    {
+        int direct = openDirectStaticFile(path);
+        if (direct != -1)
+        {
+            if (!denied || !denied->isDenied(path))
+                return direct;
+            close(direct);
+            errno = EACCES;
+            return -1;
+        }
+    }
+    char physical[PATH_MAX];
+    if (!realpath(path, physical))
+        return -1;
+    if (denied && denied->isDenied(physical))
+    {
+        errno = EACCES;
+        return -1;
+    }
+    const int flags = O_RDONLY | O_NONBLOCK | O_NOCTTY;
+    if (!vhost->restrained())
+        return openWithoutLinks(AT_FDCWD, physical, flags);
+
+    int len = strlen(physical);
+    int rootLen = physicalRootPrefix(physical, len, vhost->getDocRoot()->c_str());
+    if (!rootLen)
+        rootLen = physicalRootPrefix(physical, len, vhost->getVhRoot()->c_str());
+    if (!rootLen)
+        rootLen = physicalRootPrefix(physical, len,
+                                     getTrustedPathContext(context)->getLocation());
+    if (!rootLen)
+    {
+        errno = EACCES;
+        return -1;
+    }
+    if (rootLen == 1 || rootLen == len)
+        return openWithoutLinks(AT_FDCWD, physical, flags);
+    physical[rootLen] = 0;
+    int rootFd = openWithoutLinks(AT_FDCWD, physical, O_PATH | O_DIRECTORY);
+    if (rootFd == -1)
+        return -1;
+    int fd = openWithoutLinks(rootFd, physical + rootLen + 1, flags);
+    int err = errno;
+    close(rootFd);
+    errno = err;
+    return fd;
+}
+#endif
+
 
 static int parseContentLength(const char *pCur, const char *pEnd,
                               off_t &contentLen)
@@ -112,6 +443,17 @@ static bool isDecodedReqPathValid(const char *value, int len)
     const unsigned char *end = p + len;
     for (; p < end; ++p)
         if (*p < 0x20 || *p == 0x7f || *p == '\\')
+            return false;
+    return true;
+}
+
+
+static bool isReqHeaderValueValid(const char *value, int len)
+{
+    const unsigned char *p = (const unsigned char *)value;
+    const unsigned char *end = p + len;
+    for (; p < end; ++p)
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7f)
             return false;
     return true;
 }
@@ -259,6 +601,192 @@ int HttpReq::getNewHostNameLen() const
     return len > 0 ? getAuthorityHostLen(ls_str_cstr(&m_newHost), len) : 0;
 }
 
+
+static bool hasReqHeaderToken(const char *value, int valueLen,
+                              const char *token, int tokenLen)
+{
+    const char *end = value + valueLen;
+    while (value < end)
+    {
+        const char *itemEnd = (const char *)memchr(value, ',', end - value);
+        if (itemEnd == NULL)
+            itemEnd = end;
+        while (value < itemEnd && (*value == ' ' || *value == '\t'))
+            ++value;
+        const char *trimmedEnd = itemEnd;
+        while (trimmedEnd > value
+               && (trimmedEnd[-1] == ' ' || trimmedEnd[-1] == '\t'))
+            --trimmedEnd;
+        if (trimmedEnd - value == tokenLen
+            && strncasecmp(value, token, tokenLen) == 0)
+            return true;
+        value = itemEnd + (itemEnd < end);
+    }
+    return false;
+}
+
+
+static int parseAcceptEncodingQuality(const char *value, const char *end)
+{
+    while (value < end && (*value == ' ' || *value == '\t'))
+        ++value;
+    if (value == end)
+        return 1;
+    if (*value++ != ';')
+        return -1;
+    while (value < end && (*value == ' ' || *value == '\t'))
+        ++value;
+    if (value == end || (*value != 'q' && *value != 'Q'))
+        return -1;
+    ++value;
+    while (value < end && (*value == ' ' || *value == '\t'))
+        ++value;
+    if (value == end || *value++ != '=')
+        return -1;
+    while (value < end && (*value == ' ' || *value == '\t'))
+        ++value;
+    if (value == end || (*value != '0' && *value != '1'))
+        return -1;
+
+    bool integerOne = *value++ == '1';
+    bool positive = integerOne;
+    if (value < end && *value == '.')
+    {
+        ++value;
+        // Extra decimal precision does not change acceptance or framing.
+        while (value < end && isdigit((unsigned char)*value))
+        {
+            if (*value != '0')
+            {
+                if (integerOne)
+                    return -1;
+                positive = true;
+            }
+            ++value;
+        }
+    }
+    while (value < end && (*value == ' ' || *value == '\t'))
+        ++value;
+    return value == end ? positive : -1;
+}
+
+
+//seen/accepted/rejected codings, ACCEPT_ENCODING_BITS each, in uint16_t state.
+enum
+{
+    ACCEPT_GZIP = 1,
+    ACCEPT_BR = 2,
+    ACCEPT_ZSTD = 4,
+    ACCEPT_WILDCARD = 8,
+    ACCEPT_ENCODING_MASK = 15,
+    ACCEPT_ENCODING_BITS = 4
+};
+
+
+static void parseAcceptEncoding(const char *value, int valueLen,
+                                uint16_t &state)
+{
+    int seen = state & ACCEPT_ENCODING_MASK;
+    int accepted = (state >> ACCEPT_ENCODING_BITS) & ACCEPT_ENCODING_MASK;
+    int rejected = (state >> (ACCEPT_ENCODING_BITS * 2)) & ACCEPT_ENCODING_MASK;
+    const char *end = value + valueLen;
+    while (value < end)
+    {
+        const char *itemEnd = (const char *)memchr(value, ',', end - value);
+        if (itemEnd == NULL)
+            itemEnd = end;
+        const char *codingEnd = (const char *)memchr(value, ';',
+                                                         itemEnd - value);
+        const char *quality = codingEnd;
+        if (codingEnd == NULL)
+            codingEnd = itemEnd;
+        while (value < codingEnd && (*value == ' ' || *value == '\t'))
+            ++value;
+        while (codingEnd > value
+               && (codingEnd[-1] == ' ' || codingEnd[-1] == '\t'))
+            --codingEnd;
+
+        int coding = 0;
+        if (codingEnd - value == 4
+            && strncasecmp(value, "gzip", 4) == 0)
+            coding = ACCEPT_GZIP;
+        else if (codingEnd - value == 6
+                 && strncasecmp(value, "x-gzip", 6) == 0)
+            coding = ACCEPT_GZIP;
+        else if (codingEnd - value == 2
+                 && strncasecmp(value, "br", 2) == 0)
+            coding = ACCEPT_BR;
+        else if (codingEnd - value == 4
+                 && strncasecmp(value, "zstd", 4) == 0)
+            coding = ACCEPT_ZSTD;
+        else if (codingEnd - value == 1 && *value == '*')
+            coding = ACCEPT_WILDCARD;
+
+        if (coding)
+        {
+            int qualityValue = quality == NULL ? 1
+                               : parseAcceptEncodingQuality(quality, itemEnd);
+            seen |= coding;
+            if (qualityValue > 0 && !(rejected & coding))
+                accepted |= coding;
+            else
+            {
+                rejected |= coding;
+                accepted &= ~coding;
+            }
+        }
+        value = itemEnd + (itemEnd < end);
+    }
+    state = seen | (accepted << ACCEPT_ENCODING_BITS)
+            | (rejected << (ACCEPT_ENCODING_BITS * 2));
+}
+
+
+static bool isReqConnectionOptionValid(const char *value, int valueLen)
+{
+    const char *end = value + valueLen;
+    while (value < end)
+    {
+        const char *itemEnd = (const char *)memchr(value, ',', end - value);
+        if (itemEnd == NULL)
+            itemEnd = end;
+        while (value < itemEnd && (*value == ' ' || *value == '\t'))
+            ++value;
+        const char *trimmedEnd = itemEnd;
+        while (trimmedEnd > value
+               && (trimmedEnd[-1] == ' ' || trimmedEnd[-1] == '\t'))
+            --trimmedEnd;
+        int len = trimmedEnd - value;
+        if (len != 0)
+        {
+            const unsigned char *p = (const unsigned char *)value;
+            const unsigned char *tokenEnd = p + len;
+            for (; p < tokenEnd; ++p)
+            {
+                if ((*p >= '0' && *p <= '9')
+                    || (*p >= 'A' && *p <= 'Z')
+                    || (*p >= 'a' && *p <= 'z'))
+                    continue;
+                switch (*p)
+                {
+                case '!': case '#': case '$': case '%': case '&': case '\'':
+                case '*': case '+': case '-': case '.': case '^': case '_':
+                case '`': case '|': case '~':
+                    continue;
+                default:
+                    return false;
+                }
+            }
+            if ((len == 4 && strncasecmp(value, "host", 4) == 0)
+                || (len == 14
+                    && strncasecmp(value, "content-length", 14) == 0))
+                return false;
+        }
+        value = itemEnd + (itemEnd < end);
+    }
+    return true;
+}
+
 struct envAlias_t
 {
     const char *orgName;
@@ -386,7 +914,8 @@ static char *escape_req_query(char *p, const char *query, int queryLen)
 
 
 HttpReq::HttpReq()
-    : m_pSslConn(NULL)
+    : m_pVHostMap(NULL)
+    , m_pSslConn(NULL)
     , m_headerBuf(HEADER_BUF_INIT_SIZE)
     , m_fdReqFile(-1)
     , m_lastStatPath("")
@@ -414,6 +943,7 @@ HttpReq::HttpReq()
     m_iBodyType = REQ_BODY_UNKNOWN;
     m_cookies.init();
     m_pUrlStaticFileData = NULL;
+    memset(&m_fileStat, 0, sizeof(m_fileStat));
     m_pEncodedURI = NULL;
     m_pLogSession = NULL;
     m_pILog = NULL;
@@ -479,6 +1009,7 @@ void HttpReq::reset(int discard)
     m_pRange = NULL;
     m_lastStatPath.setStr("");
     m_pUrlStaticFileData = NULL;
+    memset(&m_fileStat, 0, sizeof(m_fileStat));
     m_pEncodedURI = NULL;
     m_iBodyType = REQ_BODY_UNKNOWN;
     m_multipartBodyGuard.reset();
@@ -834,6 +1365,8 @@ int HttpReq::processUnpackedHeaders(UnpackedHeaders *header)
         m_pUpkdHeaders = header;
         m_pUpkdHeaders->setSharedBuf(&m_headerBuf);
         m_pUpkdHeaders->clearHostLen();
+        dropReqHeader(HttpHeader::H_EXPECT);
+        dropUnknownReqHeader("Expect", 6);
     }
     return result;
 }
@@ -1147,7 +1680,6 @@ int HttpReq::processHeaderLines()
     const char *pLineBegin  = m_headerBuf.begin() + m_iReqHeaderBufFinished;
     const char *pTemp = NULL;
     const char *pTemp1 = NULL;
-    char *p;
     key_value_pair *pCurHeader = NULL;
     bool headerfinished = false;
     int index;
@@ -1162,41 +1694,18 @@ int HttpReq::processHeaderLines()
         pColon = (const char *)memchr(pLineBegin, ':', pLineEnd - pLineBegin);
         if (pColon != NULL)
         {
-            while (1)
+            if (pLineEnd + 1 >= pBEnd)
             {
-                if (pLineEnd + 1 >= pBEnd)
-                {
-                    m_iReqHeaderBufFinished = pLineBegin - m_headerBuf.begin();
-                    return 1;
-                }
-                if ((*(pLineEnd + 1) == ' ') || (*(pLineEnd + 1) == '\t'))
-                {
-                    *((char *)pLineEnd) = ' ';
-                    if (*(pLineEnd - 1) == '\r')
-                        *((char *)pLineEnd - 1) = ' ';
-                }
-                else
-                    break;
-                pLineEnd  = (const char *)memchr(pLineEnd, '\n', pBEnd - pLineEnd);
-                if (pLineEnd == NULL)
-                    return 1;
-                else if (pLineEnd[-1] != '\r')
-                    return SC_400;
-                else
-                    continue;
+                m_iReqHeaderBufFinished = pLineBegin - m_headerBuf.begin();
+                return 1;
             }
+            if ((*(pLineEnd + 1) == ' ') || (*(pLineEnd + 1) == '\t'))
+                return SC_400;
 
             nameLen = pColon - pLineBegin;
 
             pTemp = pColon + 1;
-            p = (char *)pTemp;
-            while(p < pLineEnd - 1
-                && (p = (char *)memchr(p, '\r', pLineEnd - 1 - p)) != NULL)
-            {
-                *p++ = ' ';
-            }
-
-            pTemp1 = pLineEnd;
+            pTemp1 = pLineEnd - 1;
             skipSpaceBothSide(pTemp, pTemp1);
             if (pTemp1 - pTemp >= 4 && memcmp(pTemp, "() {", 4) == 0)
             {
@@ -1204,13 +1713,19 @@ int HttpReq::processHeaderLines()
                         "CVE-2014-7169 signature detected in request header!");
                 return SC_400;
             }
-            if (memchr(pTemp, 0, pTemp1 - pTemp))
+            if (!isReqHeaderValueValid(pTemp, pTemp1 - pTemp))
             {
-                LS_INFO(getLogSession(), "Status 400: NUL byte in header value!");
+                LS_INFO(getLogSession(),
+                        "Status 400: control byte in header value!");
                 return SC_400;
             }
 
             index = HttpHeader::getIndex(pLineBegin, nameLen);
+            if (index == HttpHeader::H_COOKIE && pTemp1 - pTemp > 65535)
+            {
+                LS_INFO(getLogSession(), "Status 400: Cookie header is too large!");
+                return SC_400;
+            }
             if (index < HttpHeader::H_TE)
             {
                 if (m_commonHeaderOffset[index] == 0)
@@ -1244,12 +1759,20 @@ int HttpReq::processHeaderLines()
                                 "Authorization header!");
                         return SC_400;
                     }
+                    else if (index == HttpHeader::H_ACC_ENCODING)
+                        processAcceptEncoding(pTemp, pTemp1 - pTemp);
+                    else if (index == HttpHeader::H_COOKIE)
+                        m_iReqFlag |= IS_DUP_COOKIE;
                     index = HttpHeader::H_HEADER_END;
                 }
             }
             else if (index >= HttpHeader::H_TE
                 && index < HttpHeader::H_HEADER_END )
             {
+                if (index == HttpHeader::H_EXPECT
+                    && (ret = processExpectHeader(pTemp,
+                                                  pTemp1 - pTemp)) != 0)
+                    return ret;
                 if (m_otherHeaderLen[ index - HttpHeader::H_TE] == 0)
                 {
                     int valLen = pTemp1 - pTemp;
@@ -1257,7 +1780,7 @@ int HttpReq::processHeaderLines()
                     {
                         if (valLen == 9 && strncasecmp(pTemp, "websocket", 9) == 0)
                             m_upgradeProto = UPD_PROTO_WEBSOCKET;
-                        else if (valLen >= 3 && strncasecmp(pTemp, "h2c", 3) == 0)
+                        else if (valLen == 3 && strncasecmp(pTemp, "h2c", 3) == 0)
                         {
                             m_upgradeProto = UPD_PROTO_HTTP2;
                             //Destroy it, to avoid loop calling
@@ -1307,6 +1830,8 @@ int HttpReq::processHeaderLines()
     m_iReqHeaderBufFinished = pLineBegin - m_headerBuf.begin();
     if (headerfinished)
     {
+        if (!validateConnectionOptions())
+            return SC_400;
         if (m_ver == HTTP_1_1
             && !isHeaderSet(HttpHeader::H_HOST))
         {
@@ -1314,9 +1839,30 @@ int HttpReq::processHeaderLines()
                     "Host header!");
             return SC_400;
         }
+        if ((m_iReqFlag & IS_DUP_COOKIE)
+            && (ret = mergeDupCookieHeaders()) != 0)
+            return ret;
+        if (m_upgradeProto != UPD_PROTO_NONE
+            && !hasConnectionOption("upgrade", 7))
+        {
+            m_upgradeProto = UPD_PROTO_NONE;
+            dropUnknownReqHeader("Upgrade", 7);
+        }
+        if (m_upgradeProto == UPD_PROTO_HTTP2
+            && (!hasConnectionOption("http2-settings", 14)
+                || getHttp2SettingsCount() != 1
+                || !isHttp2SettingsValid()))
+        {
+            // A malformed optional upgrade is still a valid HTTP/1 request.
+            m_upgradeProto = UPD_PROTO_NONE;
+            dropUnknownReqHeader("Upgrade", 7);
+            dropUnknownReqHeader("HTTP2-Settings", 14);
+        }
         m_iHttpHeaderEnd = m_iReqHeaderBufFinished;
         m_iReqHeaderBufRead = m_headerBuf.size();
         m_iHeaderStatus = HEADER_OK;
+        dropReqHeader(HttpHeader::H_EXPECT);
+        dropUnknownReqHeader("Expect", 6);
         return 0;
     }
     else
@@ -1328,29 +1874,94 @@ int HttpReq::processHeaderLines()
 }
 
 
+bool HttpReq::validateConnectionOptions() const
+{
+    if (isHeaderSet(HttpHeader::H_CONNECTION)
+        && !isReqConnectionOptionValid(getHeader(HttpHeader::H_CONNECTION),
+                                       getHeaderLen(HttpHeader::H_CONNECTION)))
+        return false;
+
+    int index = 0;
+    key_value_pair *header;
+    while ((header = m_unknHeaders.getObj(index++)) != NULL)
+    {
+        if (header->keyLen == 10
+            && strncasecmp(m_headerBuf.getp(header->keyOff), "connection",
+                           10) == 0
+            && !isReqConnectionOptionValid(
+                    m_headerBuf.getp(header->valOff), header->valLen))
+            return false;
+    }
+    return true;
+}
+
+
+bool HttpReq::hasConnectionOption(const char *token, int len) const
+{
+    if (isHeaderSet(HttpHeader::H_CONNECTION)
+        && hasReqHeaderToken(getHeader(HttpHeader::H_CONNECTION),
+                             getHeaderLen(HttpHeader::H_CONNECTION),
+                             token, len))
+        return true;
+
+    int index = 0;
+    key_value_pair *header;
+    while ((header = m_unknHeaders.getObj(index++)) != NULL)
+    {
+        if (header->keyLen == 10
+            && strncasecmp(m_headerBuf.getp(header->keyOff), "connection",
+                           10) == 0
+            && hasReqHeaderToken(m_headerBuf.getp(header->valOff),
+                                 header->valLen, token, len))
+            return true;
+    }
+    return false;
+}
+
+
+int HttpReq::getHttp2SettingsCount() const
+{
+    int count = 0;
+    int index = 0;
+    key_value_pair *header;
+    while ((header = m_unknHeaders.getObj(index++)) != NULL)
+        if (header->keyLen == 14
+            && strncasecmp(m_headerBuf.getp(header->keyOff),
+                           "HTTP2-Settings", 14) == 0)
+            ++count;
+    return count;
+}
+
+
+bool HttpReq::isHttp2SettingsValid() const
+{
+    int len;
+    const char *encoded = getHttp2Settings(len);
+    AutoBuf decoded(0);
+    return H2Connection::decodeH2cSettings(encoded, len, decoded) == LS_OK;
+}
+
+
 bool HttpReq::validateHeaderName(const char *name, int name_len)
 {
     if (name_len <= 0)
         return false;
-    const char *p;
-    char ch;
-    for(p = name; p < name + name_len; ++p)
+    const unsigned char *p = (const unsigned char *)name;
+    const unsigned char *end = p + name_len;
+    for (; p < end; ++p)
     {
-        ch = *p;
-        if (isalnum(ch) || ch == '-')
+        if ((*p >= '0' && *p <= '9')
+            || (*p >= 'A' && *p <= 'Z')
+            || (*p >= 'a' && *p <= 'z'))
             continue;
-
-        switch(ch)
+        switch (*p)
         {
-        case ' ': case '\t':
-        case '(': case ')': case '<': case '>': case '@':
-        case ',': case ';': case ':': case '\\': case '\"':
-        case '/': case '[': case ']': case '?': case '=':
-        case '{': case '}':
-            goto ERROR;
+        case '!': case '#': case '$': case '%': case '&': case '\'':
+        case '*': case '+': case '-': case '.': case '^': case '_':
+        case '`': case '|': case '~':
+            continue;
         default:
-            if (ch <= 0 || iscntrl(ch))
-                goto ERROR;
+            goto ERROR;
         }
     }
     return true;
@@ -1359,6 +1970,133 @@ ERROR:
             "Status 400: Invalid character in header name: '%.*s'",
             name_len, name);
     return false;
+}
+
+
+static void shiftReqHeaderOffsets(int *offset, const int *end,
+                                  int lineBegin, int lineEnd, int shift)
+{
+    for (; offset < end; ++offset)
+        if (*offset >= lineBegin && *offset < lineEnd)
+            *offset -= shift;
+}
+
+
+// HTTP/1 clients may split cookies across several Cookie lines. Fold them
+// into one "Cookie: a; b" line inserted before the blank line ending the
+// header block, as HTTP/2 does, so cookie lookup, rewrite variables, cache
+// keys, the litespeed_role check, and backends all see the same value.
+// Duplicate lines were kept as unknown headers while parsing; remove their
+// storage as well, since the proxy forwards the raw header buffer.
+int HttpReq::mergeDupCookieHeaders()
+{
+    key_value_pair *pHeader;
+    key_value_pair *pEnd = m_unknHeaders.end();
+    int valLen = m_commonHeaderLen[HttpHeader::H_COOKIE];
+    for (pHeader = m_unknHeaders.begin(); pHeader < pEnd; ++pHeader)
+    {
+        if (pHeader->keyLen == 6 && pHeader->valLen > 0
+            && strncasecmp(m_headerBuf.getp(pHeader->keyOff), "Cookie", 6) == 0)
+            valLen += pHeader->valLen + (valLen ? 2 : 0);
+    }
+    if (valLen > 65535)
+    {
+        LS_INFO(getLogSession(), "Status 400: merged Cookie header is too large!");
+        return SC_400;
+    }
+
+    AutoBuf cookie(0);
+    if (cookie.guarantee(valLen + 10) == -1)
+        return SC_500;
+    char *pBuf = m_headerBuf.begin();
+    char *p = cookie.begin();
+    memcpy(p, "Cookie: ", 8);
+    p += 8;
+    memcpy(p, getHeader(HttpHeader::H_COOKIE),
+           m_commonHeaderLen[HttpHeader::H_COOKIE]);
+    p += m_commonHeaderLen[HttpHeader::H_COOKIE];
+    for (pHeader = m_unknHeaders.begin(); pHeader < pEnd; ++pHeader)
+    {
+        if (pHeader->keyLen == 6 && pHeader->valLen > 0
+            && strncasecmp(pBuf + pHeader->keyOff, "Cookie", 6) == 0)
+        {
+            if (p > cookie.begin() + 8)
+            {
+                memcpy(p, "; ", 2);
+                p += 2;
+            }
+            memcpy(p, pBuf + pHeader->valOff, pHeader->valLen);
+            p += pHeader->valLen;
+        }
+    }
+    memcpy(p, "\r\n", 2);
+
+    // Compact in one pass. Indexed offsets move with their containing line;
+    // unknown headers are ordered by wire position and move with one cursor.
+    char *pRead = pBuf + m_reqLineOff + m_reqLineLen + 2;
+    char *pWrite = pRead;
+    char *pHeaderEnd = pBuf + m_iReqHeaderBufFinished - 2;
+    key_value_pair *pReadHeader = m_unknHeaders.begin();
+    key_value_pair *pWriteHeader = pReadHeader;
+    int oldCfHeader = m_iCfRealIpHeader;
+    m_iCfRealIpHeader = 0;
+    while (pRead < pHeaderEnd)
+    {
+        char *pNext = (char *)memchr(pRead, '\n', pHeaderEnd - pRead);
+        assert(pNext);
+        ++pNext;
+        bool drop = pNext - pRead >= 8
+                    && strncasecmp(pRead, "Cookie:", 7) == 0;
+        int shift = pRead - pWrite;
+        int lineBegin = pRead - pBuf;
+        int lineEnd = pNext - pBuf;
+        if (!drop && shift)
+        {
+            shiftReqHeaderOffsets(m_commonHeaderOffset,
+                                  m_commonHeaderOffset + HttpHeader::H_TE,
+                                  lineBegin, lineEnd, shift);
+            shiftReqHeaderOffsets(m_otherHeaderOffset,
+                                  m_otherHeaderOffset + HttpHeader::H_HEADER_END
+                                      - HttpHeader::H_TE,
+                                  lineBegin, lineEnd, shift);
+            if (m_iHostOff >= lineBegin && m_iHostOff < lineEnd)
+                m_iHostOff -= shift;
+        }
+        while (pReadHeader < pEnd && pReadHeader->keyOff < lineEnd)
+        {
+            if (!drop)
+            {
+                *pWriteHeader = *pReadHeader;
+                pWriteHeader->keyOff -= shift;
+                pWriteHeader->valOff -= shift;
+                if (oldCfHeader == pReadHeader - m_unknHeaders.begin() + 1)
+                    m_iCfRealIpHeader = pWriteHeader - m_unknHeaders.begin() + 1;
+                ++pWriteHeader;
+            }
+            ++pReadHeader;
+        }
+        if (!drop)
+        {
+            memmove(pWrite, pRead, pNext - pRead);
+            pWrite += pNext - pRead;
+        }
+        pRead = pNext;
+    }
+    while (m_unknHeaders.end() > pWriteHeader)
+        m_unknHeaders.pop();
+
+    // The merged line fits in the removed lines' space. Move buffered body
+    // or pipelined bytes once, preserving the final CRLF before them.
+    assert(pHeaderEnd - pWrite >= valLen + 10);
+    m_commonHeaderOffset[HttpHeader::H_COOKIE] = pWrite - pBuf + 8;
+    m_commonHeaderLen[HttpHeader::H_COOKIE] = valLen;
+    memcpy(pWrite, cookie.begin(), valLen + 10);
+    pWrite += valLen + 10;
+    int removed = pHeaderEnd - pWrite;
+    memmove(pWrite, pHeaderEnd, m_headerBuf.end() - pHeaderEnd);
+    m_headerBuf.resize(m_headerBuf.size() - removed);
+    m_iReqHeaderBufFinished -= removed;
+    return processHeader(HttpHeader::H_COOKIE);
 }
 
 
@@ -1452,12 +2190,17 @@ int HttpReq::processUnpackedHeaderLines(UnpackedHeaders *headers)
                         *((char *)name + 3) = '2';
                         headers->markNameUpdated((lsxpack_header *)begin);
                     }
+                    if (index == HttpHeader::H_ACC_ENCODING)
+                        processAcceptEncoding(value, begin->val_len);
                     index = HttpHeader::H_HEADER_END;
                 }
             }
         }
         else if (index >= HttpHeader::H_TE && index < HttpHeader::H_HEADER_END)
         {
+            if (index == HttpHeader::H_EXPECT
+                && (ret = processExpectHeader(value, begin->val_len)) != 0)
+                return ret;
             m_otherHeaderLen[ index - HttpHeader::H_TE] = begin->val_len;
             m_otherHeaderOffset[index - HttpHeader::H_TE] = value - m_headerBuf.begin();
             ret = 0;
@@ -1558,24 +2301,13 @@ int HttpReq::processHeader(int index)
         m_iUserAgentType = processUserAgent(pCur, pBEnd - pCur);
         break;
     case HttpHeader::H_ACC_ENCODING:
-        if (len >= 2)
-        {
-            char ch = *pBEnd;
-            *((char *)pBEnd) = 0;
-            if (len >= 4 && strcasestr(pCur, "gzip") != NULL)
-                m_iAcceptGzip = REQ_GZIP_ACCEPT |
-                 (HttpServerConfig::getInstance().getGzipCompress() ? GZIP_ENABLED : 0);
-            if (strcasestr(pCur, "br") != NULL)
-                m_iAcceptBr = REQ_BR_ACCEPT |
-                (HttpServerConfig::getInstance().getBrCompress() ? BR_ENABLED : 0);
-            *((char *)pBEnd) = ch;
-        }
+        processAcceptEncoding(pCur, len);
         break;
     case HttpHeader::H_CONNECTION:
         if (m_ver == HTTP_1_1)
-            keepAlive(!(len >= 4 && strncasecmp(pCur, "clos", 4) == 0));
+            keepAlive(!hasReqHeaderToken(pCur, len, "close", 5));
         else
-            keepAlive(len >= 4 && strncasecmp(pCur, "keep", 4) == 0);
+            keepAlive(hasReqHeaderToken(pCur, len, "keep-alive", 10));
         break;
     case HttpHeader::H_COOKIE:
         if (len > 15 && memmem(pCur, len, "litespeed_role=", 15) != NULL)
@@ -1584,6 +2316,40 @@ int HttpReq::processHeader(int index)
     default:
         break;
     }
+    return 0;
+}
+
+
+void HttpReq::processAcceptEncoding(const char *value, int valueLen)
+{
+    parseAcceptEncoding(value, valueLen, m_iAcceptEncodingState);
+    int seen = m_iAcceptEncodingState & ACCEPT_ENCODING_MASK;
+    int accepted = (m_iAcceptEncodingState >> ACCEPT_ENCODING_BITS)
+                   & ACCEPT_ENCODING_MASK;
+    bool wildcard = (seen & ACCEPT_WILDCARD)
+                    && (accepted & ACCEPT_WILDCARD);
+    bool gzip = (seen & ACCEPT_GZIP) ? (accepted & ACCEPT_GZIP) : wildcard;
+    bool br = (seen & ACCEPT_BR) ? (accepted & ACCEPT_BR) : wildcard;
+    bool zstd = (seen & ACCEPT_ZSTD) ? (accepted & ACCEPT_ZSTD) : wildcard;
+    m_iAcceptGzip = gzip ? REQ_GZIP_ACCEPT |
+        (HttpServerConfig::getInstance().getGzipCompress() ? GZIP_ENABLED : 0)
+        : 0;
+    m_iAcceptBr = br ? REQ_BR_ACCEPT |
+        (HttpServerConfig::getInstance().getBrCompress() ? BR_ENABLED : 0)
+        : 0;
+    m_iAcceptZstd = zstd ? REQ_ZSTD_ACCEPT |
+        (HttpServerConfig::getInstance().getZstdCompress() ? ZSTD_ENABLED : 0)
+        : 0;
+}
+
+
+int HttpReq::processExpectHeader(const char *value, int len)
+{
+    if (len == 0)
+        return 0;
+    if (len != 12 || strncasecmp(value, "100-continue", 12) != 0)
+        return SC_417;
+    orContextState(EXPECT_100);
     return 0;
 }
 
@@ -1600,7 +2366,8 @@ int HttpReq::processUnknownHeader(key_value_pair *pCurHeader,
             LS_DBG_L(getLogSession(), "mark for websocket upgrade");
             m_upgradeProto = UPD_PROTO_WEBSOCKET;
         }
-        else if (pCurHeader->valLen >= 3 && strncasecmp(value, "h2c", 3) == 0)
+        else if (pCurHeader->valLen == 3
+                 && strncasecmp(value, "h2c", 3) == 0)
         {
             m_upgradeProto = UPD_PROTO_HTTP2;
             //Destroy it, to avoid loop calling
@@ -1642,16 +2409,7 @@ int HttpReq::processUnknownHeader(key_value_pair *pCurHeader,
     }
     else if (pCurHeader->keyLen == 6
                 && strncasecmp(name, "EXPECT", 6) == 0)
-        {
-            if (pCurHeader->valLen >= 3 && strncmp(value, "100", 3) == 0)
-            {
-                LS_DBG_L(getLogSession(), "client expect 100 continue, drop request header.");
-                orContextState(EXPECT_100);
-                //clear the header, do not forward
-                eraseHeader(pCurHeader);
-                m_unknHeaders.pop();
-            }
-        }
+        return processExpectHeader(value, pCurHeader->valLen);
      return 0;
 }
 
@@ -1739,7 +2497,7 @@ int HttpReq::skipSpaceBothSide(const char *&pHBegin, const char *&pHEnd)
         if (pHBegin == pHEnd)
             break;
         ch = *(pHEnd - 1);
-        if ((ch == ' ') || (ch == '\t') || (ch == '\r'))
+        if ((ch == ' ') || (ch == '\t'))
             continue;
         else
             break;
@@ -1750,7 +2508,7 @@ int HttpReq::skipSpaceBothSide(const char *&pHBegin, const char *&pHEnd)
     {
         if (pHBegin == pHEnd)
             break;
-        if ((*pHBegin == ' ') || (*pHBegin == '\t') || (*pHBegin == '\r'))
+        if ((*pHBegin == ' ') || (*pHBegin == '\t'))
             continue;
         else
             break;
@@ -1814,6 +2572,9 @@ int HttpReq::processNewReqData(const struct sockaddr *pAddr)
 
     if (!m_pVHost->enableBr())
         andBr(~BR_ENABLED);
+
+    if (!m_pVHost->enableZstd())
+        andZstd(~ZSTD_ENABLED);
     AccessCache *pAccessCache = m_pVHost->getAccessCache();
     if (pAccessCache)
     {
@@ -2162,32 +2923,35 @@ int HttpReq::detectLoopRedirect(const char *pURI, int uriLen,
 {
     //detect loop
     int i;
+    if (!pURI || uriLen < 0 || qsLen < 0 || (qsLen > 0 && !pArg))
+        return 0;
     const char *p = pURI;
     int relativeLen = uriLen;
 
     if (isHttps())
         isSSL = 1;
 
-    if (strncasecmp(p, "http", 4) == 0)
+    int schemeLen = 0;
+    if (uriLen >= 7 && strncasecmp(p, "http://", 7) == 0)
+        schemeLen = 7;
+    else if (uriLen >= 8 && strncasecmp(p, "https://", 8) == 0)
+        schemeLen = 8;
+    if (schemeLen)
     {
-        int isHttps;
-        p += 4;
-        isHttps = (*p == 's');
-        if (isHttps != isSSL)
+        int targetIsHttps = schemeLen == 8;
+        if (targetIsHttps != isSSL)
             return 0;
-        if (isHttps)
-            ++p;
-        if (strncmp(p, "://", 3) == 0)
-            p += 3;
+        p += schemeLen;
         const char *pOldHost = getHeader(HttpHeader::H_HOST);
         int oldHostLen = getHeaderLen(HttpHeader::H_HOST);
-        if ((*pOldHost) &&
-            (strncasecmp(p, pOldHost, oldHostLen) != 0))
+        const char *pEnd = pURI + uriLen;
+        if (!*pOldHost || oldHostLen >= pEnd - p
+            || strncasecmp(p, pOldHost, oldHostLen) != 0)
             return 0;
         p += oldHostLen;
         if (*p != '/')
             return 0;
-        relativeLen -= p - pURI;
+        relativeLen = pEnd - p;
     }
 
     const char *pCurURI = getURI();
@@ -2197,7 +2961,7 @@ int HttpReq::detectLoopRedirect(const char *pURI, int uriLen,
     if ((iCurURILen == relativeLen) && (iCurQSLen == qsLen)
         && (pCurURI != p) &&
         (strncmp(p, pCurURI, iCurURILen) == 0) &&
-        (strncmp(pArg, pCurArg, iCurQSLen) == 0))
+        (iCurQSLen == 0 || memcmp(pArg, pCurArg, iCurQSLen) == 0))
         return 1;
     for (i = 0; i < m_iRedirects; ++i)
     {
@@ -2209,8 +2973,8 @@ int HttpReq::detectLoopRedirect(const char *pURI, int uriLen,
                  && (strncmp(ls_str_cstr(&tmp.key), p,
                              ls_str_len(&tmp.key)) == 0)))
             && ((int)ls_str_len(&tmp.val) == qsLen)
-            && (strncmp(ls_str_cstr(&tmp.val), pArg,
-                        ls_str_len(&tmp.val)) == 0))
+            && (qsLen == 0 || memcmp(ls_str_cstr(&tmp.val), pArg,
+                                     qsLen) == 0))
             break;
     }
     if (i < m_iRedirects)   //loop detected
@@ -2223,6 +2987,8 @@ int HttpReq::detectLoopRedirect(int cmpCurUrl, const char *pUri,
                                 int uriLen,
                                 const char *pArg, int argLen)
 {
+    if (!pUri || uriLen < 0 || argLen < 0 || (argLen > 0 && !pArg))
+        return 0;
     int i = 0;
     ls_strpair_t *pUrlQs;
 
@@ -2237,10 +3003,11 @@ int HttpReq::detectLoopRedirect(int cmpCurUrl, const char *pUri,
     {
         if
         (
-            ((int)ls_str_len(&pUrlQs->key) == getURILen())
-            && (strncmp(ls_str_cstr(&pUrlQs->key), pUri, ls_str_len(&pUrlQs->key)) == 0)
-            && ((int)ls_str_len(&pUrlQs->val) == getQueryStringLen())
-            && (strncmp(ls_str_cstr(&pUrlQs->val), pArg, ls_str_len(&pUrlQs->val)) == 0)
+            ((int)ls_str_len(&pUrlQs->key) == uriLen)
+            && (memcmp(ls_str_cstr(&pUrlQs->key), pUri, uriLen) == 0)
+            && ((int)ls_str_len(&pUrlQs->val) == argLen)
+            && (argLen == 0
+                || memcmp(ls_str_cstr(&pUrlQs->val), pArg, argLen) == 0)
         )
             break;
         ++i;
@@ -2249,8 +3016,14 @@ int HttpReq::detectLoopRedirect(int cmpCurUrl, const char *pUri,
     }
     if (i < m_iRedirects)   //loop detected
     {
-        m_curUrl.key = m_pUrls[--m_iRedirects].key;
-        m_curUrl.val = m_pUrls[m_iRedirects].val;
+        // cmpCurUrl starts with the live URL at index -1.  There is no saved
+        // redirect to pop when that entry itself matches.
+        if (i >= 0 && m_iRedirects > 0)
+        {
+            --m_iRedirects;
+            m_curUrl.key = m_pUrls[m_iRedirects].key;
+            m_curUrl.val = m_pUrls[m_iRedirects].val;
+        }
         LS_ERROR(getLogSession(), "Detected loop redirection.");
         //FIXME:
         // print the redirect url stack.
@@ -2740,6 +3513,7 @@ int HttpReq::processContext()
 
 int HttpReq::processContextPath()
 {
+    clearContextState(NATIVE_AUTOINDEX);
     int ret;
     const char *pURI;
     int   iURILen;
@@ -2860,6 +3634,23 @@ int HttpReq::processURIEx(const char *pURI, int uriLen, int &cacheable)
         pBegin += m_pContext->getURILen();
         if (*(pBegin - 1) == '/')
             --pBegin;
+
+        //Auto contexts include URI-derived directory components in their
+        //locations.  Start at the configured ancestor so those components
+        //cannot hide a symlink from the per-request check.
+        const HttpContext *pCheckContext = m_pContext;
+        while (pCheckContext->isAutoContext()
+               && pCheckContext->getParent())
+            pCheckContext = pCheckContext->getParent();
+        if (pCheckContext != m_pContext)
+        {
+            int locationLen = pCheckContext->getLocationLen();
+            if (locationLen <= pathLen
+                && strncmp(pBuf, pCheckContext->getLocation(), locationLen) == 0)
+                pBegin = pBuf + locationLen;
+            else
+                pBegin = pBuf;
+        }
     }
     if (m_pUrlStaticFileData
         && m_pUrlStaticFileData->tmaccess == DateTime::s_curTime)
@@ -2867,6 +3658,7 @@ int HttpReq::processURIEx(const char *pURI, int uriLen, int &cacheable)
         //Serve the cached entry; a real path left from before an internal
         //redirect names another file.
         m_pRealPath = NULL;
+        m_fileStat = m_pUrlStaticFileData->st;
         return 0;
     }
     else if (m_pContext)
@@ -2932,6 +3724,13 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
             LS_DBG_L(getLogSession(), "(stat)File not found [%s].", pBuf);
         return checkSuffixHandler(pURI, uriLen, cacheable);
     }
+    //A FIFO handed to a script handler blocks the worker that opens it
+    //until a writer appears; refuse anything but files and directories.
+    if (!S_ISREG(m_fileStat.st_mode) && !S_ISDIR(m_fileStat.st_mode))
+    {
+        LS_DBG_L(getLogSession(), "Not a regular file [%s].", pBuf);
+        return SC_403;
+    }
     if (p != pEnd)
     {
         // set PATH_INFO and SCRIPT_NAME
@@ -2967,7 +3766,9 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
                 if (n > l)
                     continue;
                 memcpy(p, (*iter)->c_str(), n);
-                if (ls_fio_stat(pBuf, &m_fileStat) != -1)
+                //Skip index entries that are not regular files (FIFO, ...).
+                if (ls_fio_stat(pBuf, &m_fileStat) != -1
+                    && S_ISREG(m_fileStat.st_mode))
                 {
                     p += n - 1;
                     l = 0;
@@ -2985,12 +3786,27 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
                 return SC_403;
             if (m_pContext->isAutoIndexOn() || htIdx == 1)
             {
-                addEnv("LS_AI_PATH", 10, pBuf, p - pBuf);
-                const AutoStr2 *pURI = m_pVHost->getAutoIndexURI();
-                ret = internalRedirectURI(pURI->c_str(), pURI->len());
+                ret = checkSymLink(pBuf, p - pBuf, pBegin);
                 if (ret)
                     return ret;
-                return LS_FAIL;  //internal redirect
+                //Index probes may have overwritten m_fileStat, including on
+                //failure. Re-stat the directory before checking its owner.
+                if (fileStat(pBuf, &m_fileStat) == -1)
+                    return SC_403;
+                ret = checkStrictOwnership(pBuf, m_fileStat.st_uid);
+                if (ret)
+                    return ret;
+                int pathLen = p - pBuf;
+                if (m_sRealPathStore.setStr(pBuf, pathLen) != pathLen)
+                    return SC_500;
+                m_pRealPath = &m_sRealPathStore;
+                m_pUrlStaticFileData = NULL;
+                m_pHttpHandler = HandlerFactory::getInstance(
+                                        HandlerType::HT_STATIC, NULL);
+                if (!m_pHttpHandler)
+                    return SC_500;
+                orContextState(NATIVE_AUTOINDEX);
+                return 0;
             }
             if (!m_pContext->isAppContext())
                 LS_DBG_L(getLogSession(), "Index file is not available in [%s].",
@@ -3024,6 +3840,7 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
         if (m_pVHost->checkFileChanged(m_pUrlStaticFileData, m_fileStat) == 0)
         {
             m_pUrlStaticFileData->tmaccess = DateTime::s_curTime;
+            m_pUrlStaticFileData->st = m_fileStat;
             m_pRealPath = NULL;
             return 0;
         }
@@ -3031,8 +3848,121 @@ int HttpReq::processPath(const char *pURI, int uriLen, char *pBuf,
             m_pUrlStaticFileData = NULL;
     }
 
+    if (m_pHttpHandler->getType() == HandlerType::HT_NULL
+        || m_pHttpHandler->getType() == HandlerType::HT_SSI)
+    {
+        ret = openStaticFileFd(pBuf, p - pBuf, pBegin);
+        if (ret)
+            return ret;
+    }
+
     m_pRealPath = &m_sRealPathStore;
     return checkStrictOwnership(m_sRealPathStore.c_str(), m_fileStat.st_uid);
+}
+
+
+int HttpReq::openStaticFileFd(const char *pPath, int pathLen,
+                              const char *pBegin)
+{
+    int fd = -1;
+#ifdef __linux__
+    HttpServerConfig &conf = HttpServerConfig::getInstance();
+    DeniedDir *denied = conf.checkDeniedSymLink() ? conf.getDeniedDir() : NULL;
+    bool verifyPath = denied && !denied->empty();
+    bool neverFollow = m_pVHost->followSymLink() == LS_NEVER_FOLLOW;
+    if (m_pVHost->restrained() || neverFollow)
+    {
+        while (pBegin > pPath && *pBegin != '/')
+            --pBegin;
+        int baseLen = pBegin - pPath + 1;
+        char basePath[PATH_MAX];
+        if (baseLen <= 0 || baseLen >= (int)sizeof(basePath) || baseLen > pathLen)
+            return SC_500;
+        memcpy(basePath, pPath, baseLen);
+        basePath[baseLen] = 0;
+        int baseFd = ::open(basePath, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (baseFd == -1)
+            return staticFileOpenError(errno);
+
+        if (neverFollow)
+            fd = openWithoutLinks(baseFd, pBegin + 1, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+        else
+            fd = openWithResolve(baseFd, pBegin + 1, O_RDONLY | O_CLOEXEC | O_NONBLOCK,
+                                 LS_RESOLVE_BENEATH | LS_RESOLVE_NO_MAGICLINKS);
+        int err = errno;
+        close(baseFd);
+        if (fd == -1 && err == EXDEV && !neverFollow && !verifyPath)
+        {
+            fd = openBeneathVhRoot(pPath, pathLen, pBegin, m_pVHost->getVhRoot());
+            err = errno;
+        }
+        if (fd == -1)
+        {
+            if (!neverFollow && (err == EXDEV || err == ENOSYS || err == EINVAL))
+                verifyPath = true;
+            else
+                return staticFileOpenError(err);
+        }
+    }
+    else if (verifyPath)
+    {
+        fd = openDirectStaticFile(pPath);
+        if (fd != -1)
+        {
+            if (denied->isDenied(pPath))
+            {
+                close(fd);
+                return SC_403;
+            }
+            verifyPath = false;
+        }
+    }
+    bool mappedBeneathRoot = fd != -1;
+#endif
+    if (fd == -1)
+        fd = ::open(pPath, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    if (fd == -1)
+        return staticFileOpenError(errno);
+
+    struct stat st;
+    if (fstat(fd, &st) == -1)
+    {
+        int err = errno;
+        close(fd);
+        return staticFileOpenError(err);
+    }
+    if (!S_ISREG(st.st_mode))
+    {
+        close(fd);
+        return SC_403;
+    }
+#ifdef __linux__
+    if (verifyPath)
+    {
+        int checked = openCheckedStaticFile(pPath, m_pVHost, m_pContext,
+                                            denied, mappedBeneathRoot);
+        struct stat checkedStat;
+        int err = 0;
+        if (checked == -1 || fstat(checked, &checkedStat) == -1)
+            err = errno;
+        else if (checkedStat.st_dev != st.st_dev || checkedStat.st_ino != st.st_ino)
+            err = EACCES;
+        close(fd);
+        if (err)
+        {
+            if (checked != -1)
+                close(checked);
+            return staticFileOpenError(err);
+        }
+        fd = checked;
+        st = checkedStat;
+    }
+#endif
+    if (m_fdReqFile != -1)
+        close(m_fdReqFile);
+    m_fdReqFile = fd;
+    m_fileStat = st;
+    return 0;
 }
 
 
@@ -3141,18 +4071,14 @@ int HttpReq::checkSymLink(const char *pPath, int pathLen,
     }
     if (hasLink && restrained)
     {
-        if (strncmp(achTmp, m_pVHost->getVhRoot()->c_str(),
-                    m_pVHost->getVhRoot()->len()) != 0)
+        if (!isPathWithinTrustedRoot(achTmp, rpathLen,
+                                     m_pVHost, m_pContext))
         {
-            if (strncmp(achTmp, m_pContext->getLocation(),
-                        m_pContext->getLocationLen()) != 0)
-            {
-                LS_INFO(getLogSession(),
-                        "Path [%s] is beyond restrained VHOST root [%s]",
-                        achTmp, m_pVHost->getVhRoot()->c_str());
+            LS_INFO(getLogSession(),
+                    "Path [%s] is beyond restrained VHOST root [%s]",
+                    achTmp, m_pVHost->getVhRoot()->c_str());
 
-                return SC_403;
-            }
+            return SC_403;
         }
     }
     LS_DBG_H(getLogSession(),
@@ -3244,8 +4170,12 @@ void HttpReq::fixRailsPathInfo()
 {
     m_iScriptNameLen = m_pContext->getParent()->getURILen() - 1;
 
-    ls_str_set(&m_pathInfo, (char *)getOrgURI() + m_iScriptNameLen,
-               getOrgReqURILen() - m_iScriptNameLen);
+    int orgURILen = getOrgURILen();
+    int pathInfoOff = m_iScriptNameLen;
+    if (pathInfoOff > orgURILen)
+        pathInfoOff = orgURILen;
+    ls_str_set(&m_pathInfo, (char *)getOrgURI() + pathInfoOff,
+               orgURILen - pathInfoOff);
 }
 
 
@@ -3436,22 +4366,17 @@ int HttpReq::checkHotlink(const HotlinkCtrl *pHLC, const char *pSuffix)
         (pHLC->getSuffixList()->find(pSuffix) == NULL))
         return 0;
     int ret = 0;
-    char chNULL = 0;
-    char *pRef = (char *)getHeader(HttpHeader::H_REFERER);
-    if (*pRef)
+    const char *pRef = getHeader(HttpHeader::H_REFERER);
+    const char *pRefEnd = pRef + getHeaderLen(HttpHeader::H_REFERER);
+    const char *pRefHost = NULL;
+    const char *pRefHostEnd;
+    if (pRefEnd - pRef >= 7)
     {
-        char *p = (char *)memchr(pRef + 4, ':', 2);
-        if (!p)
-            pRef = &chNULL;
-        else
-        {
-            if ((*(++p) != '/') || (*(++p) != '/'))
-                pRef = &chNULL;
-            else
-                pRef = p + 1;
-        }
+        const char *p = (const char *)memchr(pRef + 4, ':', 2);
+        if (p && pRefEnd - p >= 3 && p[1] == '/' && p[2] == '/')
+            pRefHost = p + 3;
     }
-    if (!*pRef)
+    if (!pRefHost)
     {
         if (!pHLC->allowDirectAccess())
         {
@@ -3462,29 +4387,32 @@ int HttpReq::checkHotlink(const HotlinkCtrl *pHLC, const char *pSuffix)
     }
     else
     {
-        int len = strcspn(pRef, "/:");
-        char ch = *(pRef + len);
-        *(pRef + len) = 0;
+        pRefHostEnd = pRefHost;
+        while (pRefHostEnd < pRefEnd && *pRefHostEnd != '/'
+               && *pRefHostEnd != ':')
+            ++pRefHostEnd;
+        int len = pRefHostEnd - pRefHost;
         if (pHLC->onlySelf())
         {
             const char *pHost = getHeader(HttpHeader::H_HOST);
-            if (memcmp(pHost, pRef, getHeaderLen(HttpHeader::H_HOST)) != 0)
+            int hostLen = getHeaderLen(HttpHeader::H_HOST);
+            if (len != hostLen || strncasecmp(pHost, pRefHost, hostLen) != 0)
             {
                 LS_INFO(getLogSession(), "[HOTLINK] Reference from other "
-                        "website, access denied, referrer: [%s]", pRef);
+                        "website, access denied, referrer: [%.*s]",
+                        len, pRefHost);
                 ret = SC_403;
             }
         }
         else
         {
-            if (!pHLC->allowed(pRef, len))
+            if (!pHLC->allowed(pRefHost, len))
             {
                 LS_INFO(getLogSession(), "[HOTLINK] Disallowed referrer,"
-                        " access denied, referrer: [%s]", pRef);
+                        " access denied, referrer: [%.*s]", len, pRefHost);
                 ret = SC_403;
             }
         }
-        *(pRef + len) = ch;
     }
     if (ret)
     {
@@ -3565,6 +4493,12 @@ int HttpReq::getUGidChroot(uid_t *pUid, gid_t *pGid,
     default:
         *pUid = procConfig.getUid();
         *pGid = procConfig.getGid();
+    }
+    if (procConfig.isDedicatedWorkerUid(*pUid))
+    {
+        LS_INFO(getLogSession(), "CGI cannot run as the dedicated worker UID %u.",
+                (unsigned)*pUid);
+        return SC_403;
     }
     if (procConfig.getForceGid())
         *pGid = procConfig.getForceGid();
@@ -3994,12 +4928,20 @@ int HttpReq::checkScriptPermission()
 
 void HttpReq::eraseHeader(key_value_pair * pHeader)
 {
-    char *p = m_headerBuf.get_ptr(pHeader->keyOff);
+    char *pKey = m_headerBuf.get_ptr(pHeader->keyOff);
+    char *p = pKey;
     if (*(p - 1) == '\n')
     {
         --p;
         if (*(p - 1) == '\r')
             --p;
+    }
+    //Folding the field into the previous line would pad the request line
+    //with spaces, so the first field becomes an empty "xx:" field instead.
+    if (p <= m_headerBuf.get_ptr(m_reqLineOff + m_reqLineLen))
+    {
+        memset(pKey, 'x', pHeader->keyLen);
+        p = m_headerBuf.get_ptr(pHeader->valOff);
     }
     memset(p, ' ', m_headerBuf.get_ptr(pHeader->valOff)
                    + pHeader->valLen - p);
@@ -4433,41 +5375,31 @@ int HttpReq::checkUrlStaicFileCache()
 int HttpReq::toLocalAbsUrl(const char *pOrgUrl, int urlLen,
                            char *pAbsUrl, int absLen)
 {
-    const char *p1 = pOrgUrl, *p2;
-    int hostLen;
-    if ((strncasecmp(p1, "http", 4) == 0) &&
-        ((*(p1 + 4) == ':') ||
-         (((*(p1 + 4) | 0x20) == 's') && (*(p1 + 5) == ':'))))
+    if (!pOrgUrl || urlLen <= 0 || !pAbsUrl || absLen <= 0)
+        return -1;
+    const char *p1 = pOrgUrl;
+    const char *pEnd = pOrgUrl + urlLen;
+    int schemeLen = 0;
+    if (urlLen >= 7 && strncasecmp(p1, "http://", 7) == 0)
+        schemeLen = 7;
+    else if (urlLen >= 8 && strncasecmp(p1, "https://", 8) == 0)
+        schemeLen = 8;
+    if (schemeLen)
     {
-        p1 += 5;
-        if (*p1 == ':')
-            ++p1;
-        p1 += 2;
-        p2 = (const char *)memchr(p1, '/', pOrgUrl + urlLen - p1);
+        p1 += schemeLen;
+        const char *p2 = (const char *)memchr(p1, '/', pEnd - p1);
         if (!p2)
             return -1;
-        hostLen = p2 - p1;
-        if (getHeaderLen(HttpHeader::H_HOST) < hostLen)
-            hostLen = getHeaderLen(HttpHeader::H_HOST);
-        if (strncasecmp(p1, getHeader(HttpHeader::H_HOST),
-                        hostLen) == 0)
-        {
-            p1 += hostLen;
-            if (*p1 == ':')
-            {
-                const char *p = p1 + 1;
-                while (isdigit(*p))
-                    ++p;
-                if (*p == '/')
-                    p1 = p;
-            }
-            else if (*p1 != '/')
-                return -1;
-        }
-        else
+        int targetHostLen = getAuthorityHostLen(p1, p2 - p1);
+        if (targetHostLen != getHostStrLen()
+            || strncasecmp(p1, getHostStr(), targetHostLen) != 0)
             return -1;
-        memmove(pAbsUrl, p1, pOrgUrl + urlLen - p1 + 1);
-        return pOrgUrl + urlLen - p1;
+        int pathLen = pEnd - p2;
+        if (pathLen >= absLen)
+            return -1;
+        memmove(pAbsUrl, p2, pathLen);
+        pAbsUrl[pathLen] = 0;
+        return pathLen;
     }
     const char *pURI = getURI();
     p1 = pURI + getURILen() - getPathInfoLen();
@@ -4570,7 +5502,21 @@ int HttpReq::createHeaderValue(HttpSession *pSession, const char *pFmt, int len,
 
 int HttpReq::dropReqHeader(int index)
 {
-    if (m_commonHeaderOffset[index] == 0)
+    if (index < 0 || index >= HttpHeader::H_HEADER_END)
+        return 0;
+    int *pOffset;
+    uint16_t *pLen;
+    if (index < HttpHeader::H_TE)
+    {
+        pOffset = &m_commonHeaderOffset[index];
+        pLen = &m_commonHeaderLen[index];
+    }
+    else
+    {
+        pOffset = &m_otherHeaderOffset[index - HttpHeader::H_TE];
+        pLen = &m_otherHeaderLen[index - HttpHeader::H_TE];
+    }
+    if (*pOffset == 0)
         return 0;
     char *pOld = (char *)getHeader(index);
     char *pHeaderName = pOld - HttpHeader::getHeaderStringLen(index) - 1;
@@ -4580,9 +5526,87 @@ int HttpReq::dropReqHeader(int index)
             --pHeaderName;
     }
     if (m_pUpkdHeaders)
-        m_pUpkdHeaders->dropHeader(index, m_commonHeaderOffset[index]);
+        m_pUpkdHeaders->dropHeader(index, 0);
     memset(pHeaderName, 'x', HttpHeader::getHeaderStringLen(index));
-    m_commonHeaderOffset[index] = 0;
+    *pOffset = 0;
+    *pLen = 0;
+    return 0;
+}
+
+
+static int getConnectionHeaderIndex(const char *name, int len)
+{
+    int index = HttpHeader::getIndex(name, len);
+    if (index != HttpHeader::H_HEADER_END)
+        return index;
+
+    for (index = HttpHeader::H_TE;
+         index < HttpHeader::H_HEADER_END; ++index)
+    {
+        if (HttpHeader::getHeaderStringLen(index) == len
+            && strncasecmp(HttpHeader::getHeaderName(index), name, len) == 0)
+            return index;
+    }
+    return HttpHeader::H_HEADER_END;
+}
+
+
+int HttpReq::dropConnectionHeaders()
+{
+    AutoBuf options(0);
+    if (isHeaderSet(HttpHeader::H_CONNECTION)
+        && options.append(getHeader(HttpHeader::H_CONNECTION),
+                          getHeaderLen(HttpHeader::H_CONNECTION)) == -1)
+        return LS_FAIL;
+
+    int index = 0;
+    key_value_pair *header;
+    while ((header = m_unknHeaders.getObj(index++)) != NULL)
+    {
+        if (header->keyLen != 10
+            || strncasecmp(m_headerBuf.getp(header->keyOff), "connection",
+                           10) != 0)
+            continue;
+        const char comma = ',';
+        if (options.append(&comma, 1) == -1)
+            return LS_FAIL;
+        if (options.append(m_headerBuf.getp(header->valOff),
+                           header->valLen) == -1)
+            return LS_FAIL;
+    }
+
+    if (options.empty())
+    {
+        dropReqHeader(HttpHeader::H_CONNECTION);
+        dropUnknownReqHeader("Connection", 10);
+        return 0;
+    }
+
+    const char *token = options.begin();
+    const char *end = options.end();
+    while (token < end)
+    {
+        const char *itemEnd = (const char *)memchr(token, ',', end - token);
+        if (itemEnd == NULL)
+            itemEnd = end;
+        while (token < itemEnd && (*token == ' ' || *token == '\t'))
+            ++token;
+        const char *trimmedEnd = itemEnd;
+        while (trimmedEnd > token
+               && (trimmedEnd[-1] == ' ' || trimmedEnd[-1] == '\t'))
+            --trimmedEnd;
+        int len = trimmedEnd - token;
+        if (len > 0)
+        {
+            int headerIndex = getConnectionHeaderIndex(token, len);
+            if (headerIndex != HttpHeader::H_HEADER_END)
+                dropReqHeader(headerIndex);
+            dropUnknownReqHeader(token, len);
+        }
+        token = itemEnd + (itemEnd < end);
+    }
+    dropReqHeader(HttpHeader::H_CONNECTION);
+    dropUnknownReqHeader("Connection", 10);
     return 0;
 }
 

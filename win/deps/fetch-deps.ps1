@@ -17,6 +17,7 @@ $pins = @(
     @{ Dir = 'yajl';         Url = 'https://github.com/lloyd/yajl.git';             Commit = 'a0ecdde0c042b9256170f2f8890dd9451a4240aa' },
     @{ Dir = 'libxml2';      Url = 'https://gitlab.gnome.org/GNOME/libxml2.git';    Commit = '96498992efa48d52b0e8b83058bd88dbdaf153c1' },
     @{ Dir = 'coreruleset';  Url = 'https://github.com/coreruleset/coreruleset.git'; Commit = 'e03a4f6dabc7a30ebd8c52c97d28a154f590a48f' },
+    @{ Dir = 'zstd';      Url = 'https://github.com/facebook/zstd.git';             Commit = 'f8745da6ff1ad1e7bab384bd1f9d742439278e99' },
     @{ Dir = 'zlib';      Url = 'https://github.com/madler/zlib.git';               Commit = 'da607da739fa6047df13e66a2af6b8bec7c2a498' }
 )
 

@@ -87,6 +87,10 @@ protected:
 #ifdef _WIN32
     virtual void onSecTimer();
 #endif
+    //lsapilib workers write a PID packet when they accept a connection, or
+    //an LSAPI_REQ_RECEIVED ack after reading a request header, before they
+    //run the request.
+    virtual bool writesBeforeRunning() const   {   return true;    }
 
 
 public:

@@ -651,16 +651,18 @@ static int set_resp_header(const lsi_session_t *session,
     if (pSession->isRespHeaderSent())
         return LS_FAIL;
     HttpRespHeaders &respHeaders = pSession->getResp()->getRespHeaders();
+    int ret;
     if (header_index < LSI_RSPHDR_END)
     {
-        respHeaders.add((HttpRespHeaders::INDEX)header_index, val, valLen,
-                        add_method);
-        if (header_index == HttpRespHeaders::H_CONTENT_TYPE)
+        ret = respHeaders.add((HttpRespHeaders::INDEX)header_index, val,
+                              valLen, add_method);
+        if (ret == LS_OK
+            && header_index == HttpRespHeaders::H_CONTENT_TYPE)
             pSession->updateContentCompressible();
     }
     else
-        respHeaders.add(name, nameLen, val, valLen, add_method);
-    return LS_OK;
+        ret = respHeaders.add(name, nameLen, val, valLen, add_method);
+    return ret;
 }
 
 
@@ -680,13 +682,13 @@ static int set_resp_header2(const lsi_session_t *session, const char *s, int len
     //most case is change from NULL to a valid type.
 
     char *type0 = respHeaders.getContentTypeHeader(len0);
-    respHeaders.parseAdd(s, len, add_method);
+    int ret = respHeaders.parseAdd(s, len, add_method);
     char *type1 = respHeaders.getContentTypeHeader(len1);
 
     if (type0 != type1 || len0 != len1)
         pSession->updateContentCompressible();
 
-    return LS_OK;
+    return ret;
 }
 
 
@@ -2444,7 +2446,7 @@ static void foreach_ssl_env(HttpSession *pHttpSession, lsi_foreach_cb cb,
     cb(-1, "SSL_CIPHER_USEKEYSIZE", 21, buf, n, arg);
 
     pBuf = buf;
-    n = pCrypto->getEnv(HioCrypto::CIPHER_USEKEYSIZE, pBuf, 128);
+    n = pCrypto->getEnv(HioCrypto::CIPHER_ALGKEYSIZE, pBuf, 128);
     cb(-1, "SSL_CIPHER_ALGKEYSIZE", 21, buf, n, arg);
 
     int i = pCrypto->getVerifyMode();
@@ -2494,6 +2496,8 @@ static void foreach_ssl_env(HttpSession *pHttpSession, lsi_foreach_cb cb,
         }
         else
             n = pCrypto->buildVerifyErrorString(achBuf, sizeof(achBuf));
+        if (pClientCert)
+            X509_free(pClientCert);
         cb(-1, "SSL_CLIENT_VERIFY", 17, achBuf, n, arg);
     }
 }
@@ -2991,18 +2995,18 @@ static int set_resp_header_ts(const lsi_session_t *session,
         LS_TH_BENIGN(lk.getPtr(), "ok exiting");
         return LS_FAIL;
     }
+    int ret;
     if (header_index < LSI_RSPHDR_END)
     {
-        respHeaders.add((HttpRespHeaders::INDEX)header_index, val, valLen,
-                add_method);
-        if (header_index == HttpRespHeaders::H_CONTENT_TYPE)
+        ret = respHeaders.add((HttpRespHeaders::INDEX)header_index, val,
+                              valLen, add_method);
+        if (ret == LS_OK
+            && header_index == HttpRespHeaders::H_CONTENT_TYPE)
             pSession->updateContentCompressible();
     }
     else
-    {
-        respHeaders.add(name, nameLen, val, valLen, add_method);
-    }
-    return LS_OK;
+        ret = respHeaders.add(name, nameLen, val, valLen, add_method);
+    return ret;
 }
 
 
@@ -3034,13 +3038,13 @@ static int set_resp_header2_ts(const lsi_session_t *session, const char *s, int 
         return LS_FAIL;
     }
     char *type0 = respHeaders.getContentTypeHeader(len0);
-    respHeaders.parseAdd(s, len, add_method);
+    int ret = respHeaders.parseAdd(s, len, add_method);
     char *type1 = respHeaders.getContentTypeHeader(len1);
 
     if (type0 != type1 || len0 != len1)
         pSession->updateContentCompressible();
 
-    return LS_OK;
+    return ret;
 }
 
 

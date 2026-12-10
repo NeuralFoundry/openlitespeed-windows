@@ -424,6 +424,7 @@ private:
     int runExtAuthorizer(const HttpHandler *pHandler);
     int assignHandler(const HttpHandler *pHandler);
     int readReqBody();
+    int readReqBodyAndContinue();
     int reqBodyDone();
     int processURI(const char *pURI);
     int readToHeaderBuf();
@@ -523,8 +524,12 @@ private:
 
     int execExtCmdEx();
     int processUnpackedHeaders();
+    int adjustUnpackedReqBodyLength();
 
 public:
+    static bool isProxyHeaderTrusted(int useProxyHeader, int peerAccess);
+    static bool isForwardedSchemeTrusted(int useProxyHeader, int peerAccess);
+
     int  flush();
 
     int16_t isHttps() const           {   return m_request.isHttps(); }
@@ -585,6 +590,7 @@ public:
     const HttpReq *getReq() const   {   return &m_request;  }
 #ifdef RUN_TEST
     int testProcessContextMap()     {   return processContextMap();  }
+    int testContentEncodingFixup()  {   return contentEncodingFixup();  }
     HSPState testGetProcessState() const {   return m_processState;  }
     int testDeferWebSocketUpgrade(const char *pUrl, int len)
     {   return deferWebSocketUpgrade(pUrl, len);  }
@@ -600,6 +606,9 @@ public:
     {   return m_pWebSocketBackend;  }
     const AutoStr2 &testGetDeferredWebSocket() const
     {   return m_sWebSocketUrl;  }
+    int testReadReqBody()        {   return readReqBody();  }
+    int testAdjustUnpackedReqBodyLength()
+    {   return adjustUnpackedReqBodyLength();  }
 #endif
 //     HttpResp* getResp()
 //     {   return &m_response; }

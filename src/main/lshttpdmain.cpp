@@ -16,6 +16,8 @@
 *    along with this program. If not, see http://www.gnu.org/licenses/.      *
 *****************************************************************************/
 #include "lshttpdmain.h"
+#include "workervault.h"
+#include "workerstoredirs.h"
 
 #include <adns/adns.h>
 #include <edio/iouring.h>
@@ -34,6 +36,7 @@
 #include <lsiapi/lsiapihooks.h>
 #include <lsiapi/modulehandler.h>
 #include <lsr/ls_time.h>
+#include <lsr/ls_odc.h>
 #include <lsr/ls_fileio.h>
 #include <lsr/ls_strtool.h>
 #include <main/configctx.h>
@@ -42,6 +45,7 @@
 #include <main/mainserverconfig.h>
 #include <main/plainconf.h>
 #include <main/serverinfo.h>
+#include <main/serverodc.h>
 #include <quic/quicengine.h>
 #include <shm/lsshmpool.h>
 #include <socket/coresocket.h>
@@ -71,8 +75,12 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef _WIN32
+#include <glob.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
+#include <pwd.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -84,17 +92,50 @@
 #include <time.h>
 #include <unistd.h>
 #include <config.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
 #include <sys/stat.h>
 
-#define GRACEFUL_PID_FILE   DEFAULT_TMP_DIR "graceful.pid"
+#define GRACEFUL_PID_FILE   DEFAULT_TMP_DIR "/graceful.pid"
+#define CORE_DUMP_DIR       DEFAULT_TMP_DIR "/swap"
+#define CORE_ARCHIVE_DIR    DEFAULT_TMP_DIR "/bak_core"
+
+static WorkerVault s_workerVault;
+
+static int prepareWorkerVault(WorkerVault &container, bool validateOnly)
+{
+    MainServerConfig &config = MainServerConfig::getInstance();
+    const char *root = config.getServerRoot();
+    int rootLen = strlen(root);
+    while (rootLen > 1 && root[rootLen - 1] == '/') --rootLen;
+    AutoStr2 policy(root, rootLen), storage(root, rootLen);
+    policy.append("/conf/worker_vault.conf", sizeof("/conf/worker_vault.conf") - 1);
+    storage.append("/lsns/worker", sizeof("/lsns/worker") - 1);
+    // lsadm already controls server configuration. It must not be the worker UID.
+    uid_t owner = 0;
+    struct passwd *admin = getpwnam("lsadm");
+    if (admin && admin->pw_uid != ServerProcessConfig::getInstance().getWrkUid())
+        owner = admin->pw_uid;
+    if (container.prepare(policy.c_str(),
+                          storage.c_str(), validateOnly, owner,
+                          ServerProcessConfig::getInstance().getWrkUid()))
+    {
+        LS_ERROR("[Worker vault] %s", container.error());
+        if (config.getConfTestMode())
+        {
+            fprintf(stderr, "[ERROR] [Worker vault] %s\n", container.error());
+            // init() returns early here, bypassing normal -t log cleanup.
+            unlink(TEST_CONF_LOG);
+        }
+        return LS_FAIL;
+    }
+    LS_INFO("[Worker vault] %s", container.report());
+    return 0;
+}
+
 
 /***
  * Do not change the below format, it will be set correctly while packing the code
  */
-#define BUILDTIME  "built: Thu Oct 22 18:54:45 UTC 2026"
+#define BUILDTIME  "built: Wed Dec  9 20:34:00 UTC 2026"
 
 static const char s_pVersionFull[] = "LiteSpeed/" PACKAGE_VERSION
         " Open (" LS_MODULE_VERSION_INFO_ONELINE ") BUILD (" BUILDTIME ")";
@@ -223,6 +264,94 @@ int LshttpdMain::childExit(pid_t ch_pid, int stat)
 }
 
 
+static int isCoreFile(int fd, const char *name)
+{
+    struct stat st;
+    return strncmp(name, "core", 4) == 0
+           && fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+           && S_ISREG(st.st_mode);
+}
+
+
+static void archiveCoreFiles()
+{
+    int parentFd = open(DEFAULT_TMP_DIR,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parentFd == -1)
+        return;
+    int coreFd = openat(parentFd, "swap",
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (coreFd == -1)
+    {
+        close(parentFd);
+        return;
+    }
+    if (mkdirat(parentFd, "bak_core", 0700) == -1 && errno != EEXIST)
+    {
+        close(coreFd);
+        close(parentFd);
+        return;
+    }
+    int bakFd = openat(parentFd, "bak_core",
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (bakFd == -1)
+    {
+        LS_WARN("Cannot open core backup directory: %s", strerror(errno));
+        close(coreFd);
+        close(parentFd);
+        return;
+    }
+    if ((getuid() == 0 && fchown(bakFd, 0, 0) == -1)
+        || fchmod(bakFd, 0700) == -1)
+    {
+        LS_WARN("Cannot secure core backup directory: %s", strerror(errno));
+        close(bakFd);
+        close(coreFd);
+        close(parentFd);
+        return;
+    }
+
+    DIR *dir = fdopendir(dup(bakFd));
+    if (dir)
+    {
+        struct dirent *entry;
+        int count = 0;
+        while ((entry = readdir(dir)) != NULL)
+            if (isCoreFile(bakFd, entry->d_name))
+                ++count;
+        if (count >= 5)
+        {
+            rewinddir(dir);
+            while ((entry = readdir(dir)) != NULL)
+                if (isCoreFile(bakFd, entry->d_name))
+                    unlinkat(bakFd, entry->d_name, 0);
+        }
+        closedir(dir);
+    }
+
+    dir = fdopendir(dup(coreFd));
+    if (dir)
+    {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL)
+        {
+            if (!isCoreFile(coreFd, entry->d_name))
+                continue;
+            if (renameat(coreFd, entry->d_name,
+                         bakFd, entry->d_name) == -1)
+                LS_WARN("Failed to archive core file %s: %s",
+                        entry->d_name, strerror(errno));
+            else if (!isCoreFile(bakFd, entry->d_name))
+                unlinkat(bakFd, entry->d_name, 0);
+        }
+        closedir(dir);
+    }
+    close(bakFd);
+    close(coreFd);
+    close(parentFd);
+}
+
+
 int LshttpdMain::childSignaled(pid_t pid, int signal, int coredump)
 {
     static char pCoreFile[2][30] =
@@ -273,19 +402,7 @@ int LshttpdMain::childSignaled(pid_t pid, int signal, int coredump)
 #endif
 
     if (coredump)
-    {
-
-        if (access(DEFAULT_TMP_DIR "/bak_core", X_OK) == -1)
-            ::system("mkdir " DEFAULT_TMP_DIR "/bak_core");
-
-        else
-        {
-            int status = ::system("expr `ls " DEFAULT_TMP_DIR "/bak_core | wc -l` \\< 5");
-            if (WEXITSTATUS(status))
-                ::system("rm " DEFAULT_TMP_DIR "/bak_core/*");
-        }
-        ::system("mv " DEFAULT_TMP_DIR "/core* " DEFAULT_TMP_DIR "/bak_core");
-    }
+        archiveCoreFiles();
     return 0;
 }
 
@@ -306,23 +423,6 @@ static const char *findGdbPath()
             return *p;
     }
     return NULL;
-}
-
-
-static void closeFdsFrom(int lowFd)
-{
-#if defined(__linux__) && defined(SYS_close_range)
-    if (syscall(SYS_close_range, lowFd, ~0U, 0) == 0)
-        return;
-#elif defined(__FreeBSD__)
-    closefrom(lowFd);
-    return;
-#endif
-    long maxFd = sysconf(_SC_OPEN_MAX);
-    if (maxFd < 0)
-        maxFd = 65536;
-    for (long i = lowFd; i < maxFd; ++i)
-        close(i);
 }
 
 
@@ -357,7 +457,7 @@ static int collectChildStackBt(pid_t pid, const char *pGdb,
         if (nullFd == -1 || dup2(nullFd, STDIN_FILENO) == -1)
             _exit(126);
         // Do not retain listeners, control sockets, or log descriptors in GDB.
-        closeFdsFrom(3);
+        PCUtil::closeFdsFrom(3);
         unsetenv("DEBUGINFOD_URLS");
         // -iex settings apply before the attach loads symbols.
         const char *argv[] =
@@ -492,6 +592,59 @@ int LshttpdMain::checkChildStackBt(pid_t pid, const char *output_file)
 }
 
 
+static void appendCoreBacktrace(int outFd)
+{
+#ifdef _WIN32
+    (void)outFd;
+}
+#else
+    const char *pGdb = findGdbPath();
+    if (!pGdb)
+        return;
+    glob_t gl;
+    if (glob(CORE_DUMP_DIR "/core*", 0, NULL, &gl) != 0)
+        return;
+    const char *pServerRoot = MainServerConfig::getInstance().getServerRoot();
+    char achCmdArg[4096];
+    char achBinary[4096];
+    int n1 = snprintf(achCmdArg, sizeof(achCmdArg),
+                      "--command=%s/admin/misc/gdb-bt", pServerRoot);
+    int n2 = snprintf(achBinary, sizeof(achBinary), "%s/bin/lshttpd",
+                      pServerRoot);
+    if (n1 <= 0 || n1 >= (int)sizeof(achCmdArg)
+        || n2 <= 0 || n2 >= (int)sizeof(achBinary))
+    {
+        globfree(&gl);
+        return;
+    }
+    const char *argv[] =
+    {   pGdb, "--batch", achCmdArg, achBinary, gl.gl_pathv[0], NULL   };
+
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        if (dup2(outFd, STDOUT_FILENO) == -1)
+            _exit(126);
+        int nullFd = open("/dev/null", O_RDONLY);
+        if (nullFd == -1 || dup2(nullFd, STDIN_FILENO) == -1)
+            _exit(126);
+        PCUtil::closeFdsFrom(3);
+        execv(pGdb, (char *const *)argv);
+        _exit(127);
+    }
+    globfree(&gl);
+    if (pid == -1)
+    {
+        LS_ERROR("Cannot fork GDB for core backtrace: %s", strerror(errno));
+        return;
+    }
+    int status;
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
+        ;
+}
+#endif
+
+
 int LshttpdMain::SendCrashNotification(pid_t pid, int signal, int coredump,
                                        char *pCoreFile)
 {
@@ -535,32 +688,16 @@ int LshttpdMain::SendCrashNotification(pid_t pid, int signal, int coredump,
                            s_uname.release,
                            s_uname.version,
                            s_uname.machine,
-                           DEFAULT_TMP_DIR);
+                           CORE_ARCHIVE_DIR);
     }
     char achFileName[50] = "/tmp/m-XXXXXX";
     int fd = mkstemp(achFileName);
     if (fd == -1)
         return LS_FAIL;
     write(fd, achContent, len);
-    close(fd);
     if (coredump)
-    {
-        const char *pGDB = MainServerConfigObj.getGDBPath();
-        if ((pGDB == NULL || !*pGDB))
-            pGDB = "gdb";
-        char achCmd[1024];
-        ls_snprintf(achCmd, 1024,
-                    "%s --batch --command=%s/admin/misc/gdb-bt %s/bin/lshttpd %s/core* >> %s",
-                    pGDB, MainServerConfigObj.getServerRoot(),
-                    MainServerConfigObj.getServerRoot(),
-                    DEFAULT_TMP_DIR, achFileName);
-
-        if (::system(achCmd) == 0)
-        {
-
-            //removeMatchFile( DEFAULT_TMP_DIR, "core" );
-        }
-    }
+        appendCoreBacktrace(fd);
+    close(fd);
     EmailSender::sendFile(achSubject, pAdminEmails, achFileName);
     ::unlink(achFileName);
     return 0;
@@ -597,6 +734,7 @@ void LshttpdMain::onGuardTimer()
                                  ServerProcessConfig::getInstance().getPriority());
     HttpLog::onTimer();
     m_pServer->onVHostTimer();
+    ServerOdc::onTimer();
     s_count = (s_count + 1) % 5;
     clearToStopApp();
 
@@ -1185,16 +1323,346 @@ static void enableCoreDump()
 
 #endif
 
-    ::chdir(DEFAULT_TMP_DIR);
+    if (::chdir(CORE_DUMP_DIR) == -1)
+        LS_WARN("Cannot change to core directory %s: %s",
+                CORE_DUMP_DIR, strerror(errno));
 }
 
 
-void LshttpdMain::changeOwner()
+static int removeOldOwnedEntries(int fd, uid_t oldOwner, dev_t device,
+                                 int depth, int *count)
+{
+    DIR *dir = fdopendir(dup(fd));
+    if (!dir)
+        return LS_FAIL;
+    struct dirent *entry;
+    int ret = 0;
+    while (1)
+    {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry)
+        {
+            if (errno)
+                ret = -1;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0
+            || strcmp(entry->d_name, "..") == 0
+            || (depth == 0 && (strcmp(entry->d_name, "swap") == 0
+                               || strcmp(entry->d_name, "lshttpd.pid") == 0)))
+            continue;
+        struct stat st;
+        if (fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == -1)
+        {
+            if (errno == ENOENT)
+                continue;
+            ret = -1;
+            break;
+        }
+        if (st.st_uid != oldOwner)
+            continue;
+        if (++*count > 10000)
+        {
+            errno = E2BIG;
+            ret = -1;
+            break;
+        }
+        if (S_ISDIR(st.st_mode))
+        {
+            if (depth >= 32 || st.st_dev != device)
+            {
+                errno = ELOOP;
+                ret = -1;
+                break;
+            }
+            int childFd = openat(fd, entry->d_name,
+                                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat opened;
+            if (childFd == -1 || fstat(childFd, &opened) == -1
+                || opened.st_uid != oldOwner || opened.st_dev != device
+                || opened.st_ino != st.st_ino)
+            {
+                if (childFd != -1)
+                    close(childFd);
+                errno = EAGAIN;
+                ret = -1;
+                break;
+            }
+            ret = removeOldOwnedEntries(childFd, oldOwner, device,
+                                        depth + 1, count);
+            close(childFd);
+            if (ret == -1)
+                break;
+            ret = unlinkat(fd, entry->d_name, AT_REMOVEDIR);
+        }
+        else
+            ret = unlinkat(fd, entry->d_name, 0);
+        if (ret == -1)
+            break;
+    }
+    int savedErrno = errno;
+    closedir(dir);
+    if (ret == -1)
+        errno = savedErrno;
+    return ret;
+}
+
+
+static int cleanMigratedTmpDir(uid_t oldOwner)
+{
+    int fd = open(DEFAULT_TMP_DIR,
+                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1)
+        return LS_FAIL;
+    struct stat st;
+    int count = 0;
+    int ret = fstat(fd, &st);
+    if (ret == 0)
+        ret = removeOldOwnedEntries(fd, oldOwner, st.st_dev, 0, &count);
+    close(fd);
+    return ret;
+}
+
+
+// Opens DEFAULT_TMP_DIR; a link or other non-directory entry at its name
+// is replaced by a new directory.
+static int openTmpDir()
+{
+    char achParent[sizeof(DEFAULT_TMP_DIR)];
+    memcpy(achParent, DEFAULT_TMP_DIR, sizeof(DEFAULT_TMP_DIR));
+    char *pName = strrchr(achParent, '/');
+    *pName++ = 0;
+    int parentFd = open(achParent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parentFd == -1)
+        return LS_FAIL;
+    int replaced;
+    int fd = GPath::openDirAt(parentFd, pName, 0755, LS_ODC_LINK_NEVER,
+                              NULL, &replaced);
+    int err = errno;
+    close(parentFd);
+    if (replaced)
+        fprintf(stderr, "[WARN] Replaced non-directory entry %s with a "
+                "directory.\n", DEFAULT_TMP_DIR);
+    errno = err;
+    return fd;
+}
+
+
+// The PID file must be a regular file with a single link. Old installations
+// can leave a worker-owned one; once the parent is secure, bring it under
+// root's control. Any other entry at the name is removed.
+static int preparePidEntry(int dirFd)
+{
+    int pidFd = openat(dirFd, "lshttpd.pid",
+                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (pidFd == -1 && errno == ENOENT)
+        return 0;
+    struct stat st;
+    if (pidFd != -1 && fstat(pidFd, &st) == 0 && S_ISREG(st.st_mode)
+        && st.st_nlink == 1)
+    {
+        int ret = fchown(pidFd, 0, 0);
+        close(pidFd);
+        return ret;
+    }
+    if (pidFd != -1)
+        close(pidFd);
+    if (unlinkat(dirFd, "lshttpd.pid", 0) == -1 && errno != ENOENT)
+        return LS_FAIL;
+    fprintf(stderr, "[WARN] Removed invalid PID file entry %s/lshttpd.pid.\n",
+            DEFAULT_TMP_DIR);
+    return 0;
+}
+
+
+static int prepareTmpDirOnce(uid_t *oldOwner)
+{
+    int fd = openTmpDir();
+    if (fd == -1)
+        return LS_FAIL;
+    struct stat st, pathSt;
+    int ret = fstat(fd, &st);
+    if (ret == 0)
+        *oldOwner = st.st_uid;
+    if (ret == 0 && (!S_ISDIR(st.st_mode)
+                     || (getuid() != 0 && st.st_uid != getuid())))
+    {
+        errno = EPERM;
+        ret = -1;
+    }
+    if (ret == 0 && getuid() == 0)
+        ret = fchown(fd, 0, 0);
+    if (ret == 0)
+        ret = fchmod(fd, 0755);
+    // A previous owner could replace the entry in sticky /tmp before fchown().
+    if (ret == 0 && (lstat(DEFAULT_TMP_DIR, &pathSt) == -1
+                     || !S_ISDIR(pathSt.st_mode)
+                     || fstat(fd, &st) == -1
+                     || st.st_dev != pathSt.st_dev || st.st_ino != pathSt.st_ino))
+    {
+        errno = EAGAIN;
+        ret = -1;
+    }
+    if (ret == 0 && getuid() == 0)
+        ret = preparePidEntry(fd);
+    close(fd);
+    return ret;
+}
+
+
+static int prepareTmpDir(uid_t *oldOwner)
+{
+    int ret = LS_FAIL;
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        ret = prepareTmpDirOnce(oldOwner);
+        if (ret == 0 || errno != EAGAIN)
+            break;
+    }
+    return ret;
+}
+
+
+static int openOwnedChild(int parentFd, const char *name, uid_t uid,
+                          gid_t gid, mode_t mode)
+{
+    int replaced;
+    int fd = GPath::openOwnedDir(parentFd, name, uid, gid, mode, &replaced);
+    if (replaced)
+        LS_WARN("Removed non-directory entry %s; recreating it as a "
+                "directory", name);
+    return fd;
+}
+
+
+// Detached applications started under a previous worker account keep
+// running across a restart. Their sockets and pid files are handed to the
+// new worker account, so the new workers keep using those applications.
+static void adoptAppSockets(int dirFd, uid_t oldUid, uid_t uid, gid_t gid)
+{
+    int fd = openat(dirFd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dir = (fd == -1) ? NULL : fdopendir(fd);
+    if (!dir)
+    {
+        if (fd != -1)
+            close(fd);
+        return;
+    }
+    int count = 0;
+    struct dirent *pEnt;
+    struct stat st;
+    while ((pEnt = readdir(dir)) != NULL)
+    {
+        if (fstatat(dirFd, pEnt->d_name, &st, AT_SYMLINK_NOFOLLOW) == -1
+            || st.st_uid != oldUid || st.st_nlink != 1
+            || !(S_ISSOCK(st.st_mode) || S_ISREG(st.st_mode)))
+            continue;
+        if (fchownat(dirFd, pEnt->d_name, uid, gid, AT_SYMLINK_NOFOLLOW) == 0)
+            ++count;
+        else
+            LS_WARN("Failed to change owner of extapp-sock/%s: %s",
+                    pEnt->d_name, strerror(errno));
+    }
+    closedir(dir);
+    if (count > 0)
+        LS_NOTICE("Changed owner of %d entries in extapp-sock from uid %d "
+                  "to the worker user.", count, (int)oldUid);
+}
+
+
+// Hands swap entries left by a previous worker owner to the current one: the
+// per-worker directories (s<N>), which each worker empties in setupSwap(), and
+// single-link regular files kept across restarts in the workers' working
+// directory, such as ModSecurity's persistent collection database.
+static void handoffSwapEntries(int swapFd, uid_t uid, gid_t gid)
+{
+    int scanFd = dup(swapFd);
+    if (scanFd == -1)
+        return;
+    DIR *dir = fdopendir(scanFd);
+    if (!dir)
+    {
+        close(scanFd);
+        return;
+    }
+    int files = 0;
+    struct dirent *entry;
+    struct stat st;
+    while ((entry = readdir(dir)) != NULL)
+    {
+        const char *p = entry->d_name;
+        if (*p == 's' && p[1] && !p[1 + strspn(p + 1, "0123456789")])
+        {
+            int sub = openat(swapFd, p,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub == -1)
+                continue;
+            if (fstat(sub, &st) == 0 && (st.st_uid != uid || st.st_gid != gid)
+                && fchown(sub, uid, gid) == -1)
+                LS_WARN("Cannot set the owner of swap directory %s: %s.", p,
+                        strerror(errno));
+            close(sub);
+            continue;
+        }
+        if (fstatat(swapFd, p, &st, AT_SYMLINK_NOFOLLOW) == -1
+            || !S_ISREG(st.st_mode) || st.st_uid == uid || st.st_uid == 0)
+            continue;
+        int fd = openat(swapFd, p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+                        | O_NOCTTY | O_CLOEXEC);
+        if (fd == -1)
+            continue;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1
+            && st.st_uid != uid && st.st_uid != 0)
+        {
+            if (fchown(fd, uid, gid) == 0)
+                ++files;
+            else
+                LS_WARN("Cannot set the owner of swap file %s: %s.", p,
+                        strerror(errno));
+        }
+        close(fd);
+    }
+    if (files > 0)
+        LS_NOTICE("Changed owner of %d files in the swap directory to the "
+                  "worker user.", files);
+    closedir(dir);
+}
+
+
+int LshttpdMain::changeOwner()
 {
     ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
-    chown(DEFAULT_TMP_DIR, procConfig.getUid(), procConfig.getGid());
-    //chown( PID_FILE, procConfig.getUid(), procConfig.getGid() );
-    chown(DEFAULT_SWAP_DIR, procConfig.getUid(), procConfig.getGid());
+    uid_t wrkUid = procConfig.getWrkUid();
+    gid_t gid = procConfig.getGid();
+    int tmpFd = open(DEFAULT_TMP_DIR,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (tmpFd == -1)
+        return LS_FAIL;
+    int fd = openOwnedChild(tmpFd, "swap", wrkUid, gid, 0700);
+    close(tmpFd);
+    if (fd == -1)
+        return LS_FAIL;
+    if (getuid() == 0)
+        handoffSwapEntries(fd, wrkUid, gid);
+    close(fd);
+
+    int rootFd = open(MainServerConfig::getInstance().getServerRoot(),
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd == -1)
+        return LS_FAIL;
+    struct stat st;
+    bool ownerChanged = (getuid() == 0
+        && fstatat(rootFd, "extapp-sock", &st, AT_SYMLINK_NOFOLLOW) == 0
+        && S_ISDIR(st.st_mode) && st.st_uid != 0 && st.st_uid != wrkUid);
+    fd = openOwnedChild(rootFd, "extapp-sock", wrkUid, gid, 0711);
+    close(rootFd);
+    if (fd == -1)
+        return LS_FAIL;
+    if (ownerChanged)
+        adoptAppSockets(fd, st.st_uid, wrkUid, gid);
+    close(fd);
+    return 0;
 }
 
 
@@ -1220,6 +1688,7 @@ void LshttpdMain::removeOldRtreport()
 int LshttpdMain::init(int argc, char *argv[])
 {
     int ret;
+    uid_t oldTmpOwner = 0;
     ServerProcessConfig &procConfig = ServerProcessConfig::getInstance();
     if (argc > 1)
         parseOpt(argc, argv);
@@ -1240,10 +1709,22 @@ int LshttpdMain::init(int argc, char *argv[])
 #endif
     if (!m_iConfTestMode)
     {
-        mkdir(DEFAULT_TMP_DIR,  0755);
+        if (prepareTmpDir(&oldTmpOwner) == -1)
+        {
+            fprintf(stderr, "[ERROR] Invalid temporary directory %s: %s\n",
+                    DEFAULT_TMP_DIR, strerror(errno));
+            return 1;
+        }
 
         if (!iWorker && testRunningServer() != 0)
             return 2;
+        if (getuid() == 0 && oldTmpOwner != 0
+            && cleanMigratedTmpDir(oldTmpOwner) == -1)
+        {
+            fprintf(stderr, "[ERROR] Failed to remove old temporary entries: %s\n",
+                    strerror(errno));
+            return 1;
+        }
     }
     else
         MainServerConfig::getInstance().setConfTestMode(1);
@@ -1265,9 +1746,9 @@ int LshttpdMain::init(int argc, char *argv[])
     if (iWorker)
         MainServerConfig::getInstance().setDisableWebAdmin(1);
 
-    if (!iWorker && !MainServerConfig::getInstance().getDisableLogRotateAtStartup())
+    if (!iWorker && !m_iConfTestMode && !MainServerConfig::getInstance().getDisableLogRotateAtStartup())
         LOG4CXX_NS::LogRotate::roll(HttpLog::getErrorLogger()->getAppender(),
-                                    procConfig.getUid(),
+                                    procConfig.getWrkUid(),
                                     procConfig.getGid(), 1);
 
     if (procConfig.getUid() <= 10 || procConfig.getGid() < 10)
@@ -1282,7 +1763,14 @@ int LshttpdMain::init(int argc, char *argv[])
                  MainServerConfigObj.getGroup(), procConfig.getGid());
         return 1;
     }
-    changeOwner();
+    if (!m_iConfTestMode && changeOwner() == -1)
+    {
+        fprintf(stderr, "[ERROR] Failed to prepare swap or extapp-sock: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    if (!m_iConfTestMode)
+        archiveCoreFiles();
 
 #ifndef IS_LSCPD
     plainconf::flushErrorLog();
@@ -1339,6 +1827,32 @@ int LshttpdMain::init(int argc, char *argv[])
 
 #endif
 
+    if (MainServerConfig::getInstance().getWorkerVault())
+    {
+        if ((!m_iConfTestMode && (m_noCrashGuard
+                || !MainServerConfig::getInstance().getCrashGuard()))
+            || procConfig.getChroot() != NULL)
+        {
+            LS_ERROR("[Worker vault] Requires crash-guard mode without server chroot");
+            if (m_iConfTestMode)
+            {
+                fprintf(stderr, "[ERROR] [Worker vault] Server chroot is unsupported\n");
+                unlink(TEST_CONF_LOG);
+            }
+            return LS_FAIL;
+        }
+        if (prepareWorkerVault(s_workerVault, m_iConfTestMode != 0))
+            return LS_FAIL;
+        if (!m_iConfTestMode && s_workerVault.probe())
+        {
+            LS_ERROR("[Worker vault] %s", s_workerVault.error());
+            fprintf(stderr, "[ERROR] [Worker vault] %s\n", s_workerVault.error());
+            return LS_FAIL;
+        }
+        if (!m_iConfTestMode)
+            LS_NOTICE("[Worker vault] Prepared %s (%u directory mounts per worker)",
+                      s_workerVault.generation(), s_workerVault.rootCount());
+    }
     if (m_iConfTestMode)
     {
         return 0;
@@ -1364,16 +1878,24 @@ int LshttpdMain::init(int argc, char *argv[])
 
 #if defined(__FreeBSD__)
     //setproctitle( "%s", "lshttpd" );
+    const char *pCleanupTitle = NULL;
 #else
     argv[1] = NULL;
 #ifdef IS_LSCPD
     strcpy(argv[0], "lscpd (lscpd - main)");
+    const char *pCleanupTitle = "lscpd (lscpd - cleanup)";
 #else
     strcpy(argv[0], "openlitespeed (lshttpd - main)");
+    const char *pCleanupTitle = "openlitespeed (lshttpd - cleanup)";
 #endif
 #endif
     //if ( !m_noCrashGuard && ( m_pBuilder->getCrashGuard() ))
     s_iCpuCount = PCUtil::getNumProcessors();
+
+    int staleDirs = WorkerStoreDirs::startCleanup(argv[0], pCleanupTitle);
+    if (staleDirs > 0)
+        LS_NOTICE("Removing data of previous worker accounts from %d "
+                  "storage directories in the background.", staleDirs);
 
     //Server init done
     if (GlobalServerSessionHooks->isEnabled(LSI_HKPT_MAIN_INITED))
@@ -1422,6 +1944,7 @@ int LshttpdMain::init(int argc, char *argv[])
     }
     //if ( fcntl( 5, F_GETFD, 0 ) > 0 )
     //    printf( "find it!\n" );
+    ServerOdc::onServingStart();
     if (getuid() == 0)
     {
         if (m_pServer->changeUserChroot() == -1)
@@ -1485,7 +2008,7 @@ int LshttpdMain::main(int argc, char *argv[])
         if (m_iConfTestMode)
         {
             int ret = 0;
-            int fd = ::open(TEST_CONF_LOG, O_RDONLY);
+            int fd = ::open(TEST_CONF_LOG, O_RDONLY | O_NONBLOCK);
             if (fd != -1)
             {
                 struct stat st;
@@ -1701,7 +2224,14 @@ int LshttpdMain::startChild(ChildProc *pProc)
     }
     if (pProc->m_pid == 0)
     {
-        //child process
+        // Apply the filesystem view before AIO threads and module worker hooks.
+        if (MainServerConfig::getInstance().getWorkerVault()
+            && s_workerVault.enter())
+        {
+            LS_ERROR("[Worker vault] Worker setup failed: %s",
+                     s_workerVault.error());
+            _exit(LS_FAIL);
+        }
         onNewChildStart(pProc);
         return 0;
     }
@@ -2319,7 +2849,7 @@ static long getBootTime()
         return s_boot_time;
     s_jiffies_per_sec = sysconf(_SC_CLK_TCK);
     char stat_buf[40960];
-    int fd = open("/proc/stat",O_RDONLY);
+    int fd = open("/proc/stat", O_RDONLY | O_NONBLOCK);
 
     if (fd < 0)
         return -1;
@@ -2346,7 +2876,7 @@ static long getProcessNameStartTimeSinceBoot(int pid, char *proc_name)
     char stat_buf[4096];
     char proc_pid_path[80];
     snprintf(proc_pid_path, sizeof(proc_pid_path), "/proc/%d/stat", pid);
-    int fd = open(proc_pid_path ,O_RDONLY);
+    int fd = open(proc_pid_path, O_RDONLY | O_NONBLOCK);
 
     if(fd < 0)
         return -1;
