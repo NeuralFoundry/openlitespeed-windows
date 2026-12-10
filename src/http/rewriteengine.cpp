@@ -150,17 +150,17 @@ int RewriteEngine::loadRewriteFile(char *path, RewriteRuleList *pRuleList,
         s_loads = 0;
         s_bytes = 0;
     }
-    if (depth >= REWRITE_FILE_MAX_DEPTH)
-    {
-        LS_ERROR("Rewrite file [%s] is nested more than %d levels deep.",
-                 path, REWRITE_FILE_MAX_DEPTH);
-        return LS_FAIL;
-    }
     if (++s_loads > REWRITE_FILE_MAX_LOADS)
     {
         if (s_loads == REWRITE_FILE_MAX_LOADS + 1)
             LS_ERROR("Rewrite file [%s] not loaded: more than %d rewrite "
                      "files in one load.", path, REWRITE_FILE_MAX_LOADS);
+        return LS_FAIL;
+    }
+    if (depth >= REWRITE_FILE_MAX_DEPTH)
+    {
+        LS_ERROR("Rewrite file [%s] is nested more than %d levels deep.",
+                 path, REWRITE_FILE_MAX_DEPTH);
         return LS_FAIL;
     }
 
