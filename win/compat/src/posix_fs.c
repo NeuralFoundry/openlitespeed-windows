@@ -622,6 +622,73 @@ int lstat(const char *path, struct stat *st)
     return stat_impl(path, st, 1);
 }
 
+int ols_handle_is_link(HANDLE h)
+{
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof(ti)))
+        return -1;
+    if (!(ti.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return 0;
+    return IsReparseTagNameSurrogate(ti.ReparseTag) ? 1 : 2;
+}
+
+int ols_path_has_link(const char *path)
+{
+    wchar_t w[PATH_MAX];
+    size_t i = 0, j, len;
+    int special;
+    if (ols_path_to_w(path, w, PATH_MAX, &special) != 0)
+        return -1;
+    if (special != OLS_SPECIAL_NONE)
+        return 0;
+    len = wcslen(w);
+    if (wcsncmp(w, L"\\\\?\\UNC\\", 8) == 0 || (w[0] == L'\\' && w[1] == L'\\' && w[2] != L'?'))
+    {
+        i = (w[2] == L'?') ? 8 : 2;
+        while (w[i] && w[i] != L'\\')
+            ++i;
+        if (w[i])
+            ++i;
+        while (w[i] && w[i] != L'\\')
+            ++i;
+    }
+    else
+    {
+        if (wcsncmp(w, L"\\\\?\\", 4) == 0)
+            i = 4;
+        if (w[i] && w[i + 1] == L':')
+            i += 2;
+    }
+    for (j = i + 1; j <= len; ++j)
+    {
+        wchar_t c = w[j];
+        DWORD a;
+        if ((c != L'\\' && c != 0) || w[j - 1] == L'\\')
+            continue;
+        w[j] = 0;
+        a = GetFileAttributesW(w);
+        if (a == INVALID_FILE_ATTRIBUTES)
+        {
+            w[j] = c;
+            return 0;
+        }
+        if (a & FILE_ATTRIBUTE_REPARSE_POINT)
+        {
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(w, &fd);
+            w[j] = c;
+            if (h == INVALID_HANDLE_VALUE)
+                return 1;
+            FindClose(h);
+            if (IsReparseTagNameSurrogate(fd.dwReserved0))
+                return 1;
+            continue;
+        }
+        w[j] = c;
+    }
+    return 0;
+}
+
 int fstat(int fd, struct stat *st)
 {
     int type = ols_fd_type(fd);
@@ -1408,7 +1475,7 @@ DIR *opendir(const char *path)
         }
     }
     d->first = 1;
-    d->fd = -1;
+    d->fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     return d;
 }
 
@@ -1428,7 +1495,11 @@ DIR *fdopendir(int fd)
         return NULL;
     d = opendir(p);
     if (d)
+    {
+        if (d->fd >= 0)
+            close(d->fd);
         d->fd = fd;
+    }
     return d;
 }
 

@@ -4529,6 +4529,11 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
             LS_ERROR("workerVault must be 0 or 1");
             return LS_FAIL;
         }
+#ifdef _WIN32
+        if (value && *value == '1')
+            LS_WARN("workerVault is not supported on Windows and is ignored");
+        value = NULL;
+#endif
         MainServerConfigObj.setWorkerVault(value && *value == '1');
     }
 
@@ -4607,6 +4612,11 @@ int HttpServerImpl::configServerBasics(int reconfig, const XmlNode *pRoot)
             m_pri_gid = pw->pw_gid;
 
             const char *pWorkerUser = pRoot->getChildValue("workerUser");
+#ifdef _WIN32
+            if (pWorkerUser && *pWorkerUser)
+                LS_WARN("workerUser is not supported on Windows and is ignored");
+            pWorkerUser = NULL;
+#endif
             const char *error = procConf.configWorkerUser(pWorkerUser,
                                                          MainServerConfigObj.getWorkerVault());
             if (error)

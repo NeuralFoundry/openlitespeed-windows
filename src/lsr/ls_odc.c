@@ -491,7 +491,7 @@ static int parent(struct walk *w)
 
 int ls_odc_can_check_links(void)
 {
-#ifdef O_PATH
+#if defined(O_PATH) && !defined(_WIN32)
     return 1;
 #else
     return 0;
@@ -905,6 +905,18 @@ static int open_path(const char *path, size_t len, uint32_t sec, int want_dir)
         return fail(EINVAL);
     if (len >= PATH_MAX)
         return fail(ENAMETOOLONG);
+#ifdef _WIN32
+    if (links == LS_ODC_LINK_NEVER)
+    {
+        char name[PATH_MAX];
+        memcpy(name, path, len);
+        name[len] = 0;
+        int rc = ols_path_has_link(name);
+        if (rc != 0)
+            return rc > 0 ? fail(ELOOP) : -1;
+    }
+    links = LS_ODC_LINK_ALWAYS;
+#endif
     if (links == LS_ODC_LINK_ALWAYS)
     {
         char name[PATH_MAX];

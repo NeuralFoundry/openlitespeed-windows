@@ -470,6 +470,22 @@ int open(const char *path, int flags, ...)
         attrs |= FILE_FLAG_WRITE_THROUGH;
     share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     h = ols_open_path_sa(path, access, share, disp, attrs, &special, psa);
+    if (h != INVALID_HANDLE_VALUE && (flags & O_NOFOLLOW) && special == OLS_SPECIAL_NONE)
+    {
+        int lnk = ols_handle_is_link(h);
+        if (lnk == 1 && !(flags & O_PATH))
+        {
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+            errno = ELOOP;
+        }
+        else if (lnk == 2)
+        {
+            CloseHandle(h);
+            h = ols_open_path_sa(path, access, share, disp,
+                                 attrs & ~FILE_FLAG_OPEN_REPARSE_POINT, &special, psa);
+        }
+    }
     if (psa)
         LocalFree(sa.lpSecurityDescriptor);
     if (h == INVALID_HANDLE_VALUE)

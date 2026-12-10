@@ -1109,6 +1109,18 @@ bool set_acme_on(const S &conf)
 
 }
 
+static S account_email(Acme &acme)
+{
+    J a;
+    if (!acme.fetch(acme.kid, a))
+        return S();
+    if (const J *c = a.get("contact"))
+        for (auto &u : c->a)
+            if (u.t == J::STR && u.s.compare(0, 7, "mailto:") == 0)
+                return u.s.substr(7);
+    return S();
+}
+
 extern "C" int ols_acme_rekey(const char *configDir, const char *serverUrl, ols_acme_log_fn log)
 {
     g_log = log;
@@ -1129,6 +1141,14 @@ extern "C" int ols_acme_rekey(const char *configDir, const char *serverUrl, ols_
     EC_KEY_free(k);
     if (nid == NID_secp384r1)
         return 0;
+    S email;
+    {
+        Acme old;
+        if (setup(old, cfg, server_url(serverUrl), false) && old.account(S(), false))
+            email = account_email(old);
+    }
+    if (email.empty())
+        email = admin_email(cfg + "\\..\\..\\httpd_config.conf");
     if (!MoveFileExW(W(keyFile).c_str(), W(prev).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
         say(1, "cannot set aside %s (error %lu)", keyFile.c_str(), GetLastError());
@@ -1137,7 +1157,7 @@ extern "C" int ols_acme_rekey(const char *configDir, const char *serverUrl, ols_
     say(0, "moving the ACME account to a P-384 key, the old key is kept as %s", prev.c_str());
     Acme acme;
     if (setup(acme, cfg, server_url(serverUrl), true)
-        && acme.account(admin_email(cfg + "\\..\\..\\httpd_config.conf"), true))
+        && acme.account(email, true))
     {
         say(0, "the ACME account now has a P-384 key, thumbprint %s", acme.thumb.c_str());
         return 1;

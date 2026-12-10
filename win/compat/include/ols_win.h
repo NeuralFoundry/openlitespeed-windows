@@ -1079,6 +1079,8 @@ static __forceinline int ols_is_drive_path(const char *p)
            && p[1] == ':' && (p[2] == '/' || p[2] == '\\');
 }
 int ols_strip_server_drive(char *p);
+int ols_path_has_link(const char *path);
+int ols_handle_is_link(HANDLE h);
 const char *ols_system_ca_file(void);
 int ols_native_path(const char *p, int len, char *buf, int buflen);
 int ols_mapped_path(const char *p, char *buf, int buflen);

@@ -1291,7 +1291,11 @@ void HttpVHost::configRewriteMap(const XmlNode *pNode)
                 if (ctx->expandVariable(pLocation + 4, expanded, sizeof(expanded), 1) <= 0
                     || GPath::getAbsoluteFile(path, MAX_PATH_LEN,
                               MainServerConfig::getInstance().getServerRoot(), expanded)
+#ifdef _WIN32
+                    || (*path != '/' && !ols_is_drive_path(path)))
+#else
                     || *path != '/')
+#endif
                 {
                     LS_ERROR(ctx, "Invalid file location for rewrite map [%s].", pName);
                     continue;

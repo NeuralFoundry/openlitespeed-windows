@@ -1730,16 +1730,18 @@ int AcmeCertMap::runQueue(const char *queue, int mainPid)
         char stamp[MAX_PATH_LEN];
         struct stat st;
         snprintf(stamp, sizeof(stamp), "%s/reload.stamp", configDir);
-        if (stat(stamp, &st) == 0 && time(NULL) - st.st_mtime < 600)
-            LS_NOTICE("[ACME] The new certificates apply at the next reload\n");
-        else
+        time_t age = stat(stamp, &st) == 0 ? time(NULL) - st.st_mtime : 600;
+        if (age >= 0 && age < 600)
         {
-            FILE *s = fopen(stamp, "w");
-            if (s)
-                fclose(s);
-            LS_NOTICE("[ACME] Doing graceful restart to apply new certs\n");
-            kill(mainPid, SIGUSR1);
+            LS_NOTICE("[ACME] The new certificates apply in %d seconds\n",
+                      (int)(600 - age));
+            Sleep((DWORD)(600 - age) * 1000);
         }
+        FILE *s = fopen(stamp, "w");
+        if (s)
+            fclose(s);
+        LS_NOTICE("[ACME] Doing graceful restart to apply new certs\n");
+        kill(mainPid, SIGUSR1);
     }
     return ok ? 0 : 1;
 }

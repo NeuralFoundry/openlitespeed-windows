@@ -126,7 +126,11 @@ static const char *internMimeType(const char *pType)
 //True if pPath lies inside pDir by its text, with no ".." component.
 static int isInsideDir(const char *pPath, const char *pDir)
 {
-    if (!pDir || *pDir != '/')
+    if (!pDir || (*pDir != '/'
+#ifdef _WIN32
+                  && !ols_is_drive_path(pDir)
+#endif
+                  ))
         return 0;
     size_t len = strlen(pDir);
     while (len > 1 && pDir[len - 1] == '/')

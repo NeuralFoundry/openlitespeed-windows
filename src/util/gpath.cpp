@@ -707,6 +707,13 @@ int GPath::openDir(const char *path, int createMode)
         return openDir("/tmp", path + 5, createMode);
     if (*path == '/')
         return openDir("/", path + 1, createMode);
+#ifdef _WIN32
+    if (ols_is_drive_path(path))
+    {
+        char root[4] = { path[0], ':', '/', 0 };
+        return openDir(root, path + 3, createMode);
+    }
+#endif
     return openDir(".", path, createMode);
 }
 
@@ -951,12 +958,23 @@ bool GPath::hasDotDot(const char *pPath, const char *pEnd)
 }
 
 
+static size_t rootLength(const char *pPath)
+{
+#ifdef _WIN32
+    if (ols_is_drive_path(pPath))
+        return 3;
+#endif
+    return 1;
+}
+
+
 static size_t parentLength(const char *pPath, size_t len)
 {
+    size_t root = rootLength(pPath);
     const char *p = pPath + len;
-    while (p > pPath && *--p != '/')
+    while (p > pPath + root - 1 && *--p != '/')
         ;
-    return (p == pPath) ? 1 : p - pPath;
+    return ((size_t)(p - pPath) < root) ? root : p - pPath;
 }
 
 
@@ -968,7 +986,8 @@ int GPath::openServerDir(const char *pPath, int mode, uint32_t sec,
     while (len > 1 && pPath[len - 1] == '/')
         --len;
     *pCreated = 0;
-    if (*pPath != '/' || len <= 1 || len >= sizeof(achPath))
+    size_t root = rootLength(pPath);
+    if ((root == 1 && *pPath != '/') || len <= root || len >= sizeof(achPath))
     {
         errno = (len >= sizeof(achPath)) ? ENAMETOOLONG : EINVAL;
         return -1;
@@ -978,7 +997,7 @@ int GPath::openServerDir(const char *pPath, int mode, uint32_t sec,
 
     size_t have = parentLength(achPath, len);
     int fd = ls_odc_open_dir(achPath, have, sec);
-    while (fd == -1 && errno == ENOENT && have > 1)
+    while (fd == -1 && errno == ENOENT && have > root)
     {
         have = parentLength(achPath, have);
         fd = ls_odc_open_dir(achPath, have, sec);
