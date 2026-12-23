@@ -32,7 +32,14 @@
 #endif
 #define WIDEN2(x) L##x
 #define WIDEN(x) WIDEN2(x)
-#define UNINSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenLiteSpeed"
+#ifndef OLS_ARP_HIVE
+#define OLS_ARP_HIVE  HKEY_LOCAL_MACHINE
+#endif
+#ifndef OLS_ARP_ROOT
+#define OLS_ARP_ROOT  L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+#endif
+#define UNINSTALL_KEY OLS_ARP_ROOT L"OpenLiteSpeedForWindows"
+#define LEGACY_KEY    OLS_ARP_ROOT L"OpenLiteSpeed"
 #define MAGIC         "OLSPAYLD"
 
 enum { ID_MODE = 100, ID_DIR, ID_DIR_BR, ID_PHP, ID_PHP_BR, ID_WWW, ID_WWW_BR, ID_PORT, ID_APORT,
@@ -366,6 +373,63 @@ static int exists(const wchar_t *p)
     return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
 }
 
+static int arp_location(const wchar_t *key, wchar_t *out)
+{
+    DWORD type, size = MAX_PATH * sizeof(wchar_t);
+    if (RegGetValueW(OLS_ARP_HIVE, key, L"InstallLocation", RRF_RT_REG_SZ, &type, out, &size) != ERROR_SUCCESS)
+        out[0] = 0;
+    return out[0] != 0;
+}
+
+static int arp_live(const wchar_t *key, wchar_t *out)
+{
+    wchar_t exe[MAX_PATH + 32];
+    if (!arp_location(key, out))
+        return 0;
+    swprintf(exe, MAX_PATH + 32, L"%s\\bin\\openlitespeed.exe", out);
+    if (!exists(exe))
+        out[0] = 0;
+    return out[0] != 0;
+}
+
+static void full_dir(const wchar_t *in, wchar_t *out)
+{
+    DWORD n = GetFullPathNameW(in, MAX_PATH, out, NULL);
+    size_t len;
+    if (n == 0 || n >= MAX_PATH)
+    {
+        wcsncpy(out, in, MAX_PATH - 1);
+        out[MAX_PATH - 1] = 0;
+    }
+    len = wcslen(out);
+    while (len > 3 && (out[len - 1] == L'\\' || out[len - 1] == L'/'))
+        out[--len] = 0;
+}
+
+static int same_dir(const wchar_t *a, const wchar_t *b)
+{
+    wchar_t fa[MAX_PATH], fb[MAX_PATH];
+    full_dir(a, fa);
+    full_dir(b, fb);
+    return _wcsicmp(fa, fb) == 0;
+}
+
+static int installed_location(wchar_t *out)
+{
+    return arp_live(UNINSTALL_KEY, out) || arp_live(LEGACY_KEY, out);
+}
+
+static void arp_forget(const wchar_t *key, const wchar_t *dir)
+{
+    wchar_t loc[MAX_PATH];
+    HKEY k;
+    if (RegOpenKeyExW(OLS_ARP_HIVE, key, 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return;
+    RegCloseKey(k);
+    if (!arp_live(key, loc) || same_dir(loc, dir))
+        RegDeleteKeyW(OLS_ARP_HIVE, key);
+}
+
 #define DL_BASE 1000
 static const wchar_t *s_dl_branches[] = { L"8.5", L"8.4", L"8.3", L"8.2" };
 static wchar_t g_laragon[MAX_PATH], g_xampp[MAX_PATH], g_download[8], g_existing[MAX_PATH];
@@ -409,20 +473,11 @@ static void detect_all(void)
         g_xampp[0] = 0;
     phpd_detect(g_laragon, g_xampp, NULL);
     {
-        DWORD type, size = sizeof(g_existing);
         wchar_t exe[MAX_PATH];
-        g_existing[0] = 0;
-        if (RegGetValueW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, L"InstallLocation", RRF_RT_REG_SZ, &type, g_existing,
-                         &size) == ERROR_SUCCESS)
+        if (installed_location(g_existing) && conf_php_dir(g_existing, exe))
         {
-            swprintf(exe, MAX_PATH, L"%s\\bin\\openlitespeed.exe", g_existing);
-            if (!exists(exe))
-                g_existing[0] = 0;
-            else if (conf_php_dir(g_existing, exe))
-            {
-                phpd_add(exe, L"Current", NULL);
-                qsort(phpd_list, phpd_count, sizeof(phpd_t), phpd_cmp);
-            }
+            phpd_add(exe, L"Current", NULL);
+            qsort(phpd_list, phpd_count, sizeof(phpd_t), phpd_cmp);
         }
     }
     for (i = 0; i < phpd_count; ++i)
@@ -1247,7 +1302,7 @@ static DWORD WINAPI install_thread(void *arg)
         else
             DeleteFileW(path);
     }
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS)
+    if (RegCreateKeyExW(OLS_ARP_HIVE, UNINSTALL_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS)
     {
         DWORD one = 1;
         reg_set(k, L"DisplayName", PRODUCT);
@@ -1262,6 +1317,7 @@ static DWORD WINAPI install_thread(void *arg)
         RegSetValueExW(k, L"NoModify", 0, REG_DWORD, (const BYTE *)&one, 4);
         RegSetValueExW(k, L"NoRepair", 0, REG_DWORD, (const BYTE *)&one, 4);
         RegCloseKey(k);
+        arp_forget(LEGACY_KEY, g_dir);
     }
     if (!g_service && g_tray && RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                                               0, KEY_SET_VALUE, &k) == ERROR_SUCCESS)
@@ -1594,16 +1650,16 @@ static int lsphp_is_ours(const wchar_t *dir, const wchar_t *target)
 
 static int php_used_elsewhere(const wchar_t *dir, const wchar_t *php)
 {
-    wchar_t roots[4][MAX_PATH], d[MAX_PATH], other[MAX_PATH], full[MAX_PATH];
-    DWORD type, size = sizeof(d);
+    wchar_t roots[5][MAX_PATH], d[MAX_PATH], other[MAX_PATH], full[MAX_PATH];
     int n = 0, i;
     if (phpd_find_laragon(d))
         swprintf(roots[n++], MAX_PATH, L"%s\\bin\\openlitespeed", d);
     if (phpd_find_xampp(d))
         swprintf(roots[n++], MAX_PATH, L"%s\\openlitespeed", d);
     wcscpy(roots[n++], L"C:\\OpenLiteSpeed");
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, L"InstallLocation", RRF_RT_REG_SZ, &type, d, &size)
-        == ERROR_SUCCESS)
+    if (arp_location(UNINSTALL_KEY, d))
+        wcscpy(roots[n++], d);
+    if (arp_location(LEGACY_KEY, d))
         wcscpy(roots[n++], d);
     if (!GetFullPathNameW(dir, MAX_PATH, full, NULL))
         wcscpy(full, dir);
@@ -1708,7 +1764,8 @@ static int uninstall(const wchar_t *dir)
         delete_tree(sm, NULL, NULL);
         RemoveDirectoryW(sm);
     }
-    RegDeleteKeyW(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
+    arp_forget(UNINSTALL_KEY, dir);
+    arp_forget(LEGACY_KEY, dir);
     swprintf(p, MAX_PATH, L"%s\\www", dir);
     swprintf(data, MAX_PATH, L"%s\\data", dir);
     delete_tree(dir, exists(p) ? p : NULL, exists(data) ? data : NULL);
